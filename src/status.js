@@ -9,11 +9,20 @@
 
   let label = null;
   let timer = null;
+  const reReport = () => { if (label !== null && !document.prerendering) report(label); };
+  const onPageShow = (e) => { if (e.persisted) reReport(); };
+  const detach = () => {
+    window.removeEventListener('pageshow', onPageShow);
+    document.removeEventListener('prerenderingchange', reReport);
+  };
   const report = (msg) => {
     try {
+      if (!chrome.runtime || !chrome.runtime.id) { detach(); return; }
       const p = chrome.runtime.sendMessage(msg);
       if (p && typeof p.catch === 'function') p.catch(() => {});
-    } catch (e) { /* 扩展已重载或上下文失效 */ }
+    } catch (e) {
+      detach(); // 扩展已重载或上下文失效，摘除监听不再空跑
+    }
   };
 
   const onRes = (e) => {
@@ -22,14 +31,13 @@
     label = e.detail;
     if (timer !== null) { clearInterval(timer); timer = null; }
     document.removeEventListener(STATUS_RES, onRes);
-    report(label);
+    reReport();
   };
   document.addEventListener(STATUS_RES, onRes);
 
-  // 从往返缓存（bfcache）恢复的页面不会重跑脚本，但浏览器会把图标重置成灰色，重新报一次
-  window.addEventListener('pageshow', (e) => {
-    if (e.persisted && label !== null) report(label);
-  });
+  // bfcache 恢复 / 预渲染激活时不会重跑脚本，但浏览器会重置图标，重新报一次
+  window.addEventListener('pageshow', onPageShow);
+  document.addEventListener('prerenderingchange', reReport, { once: true });
 
   const ask = () => document.dispatchEvent(new CustomEvent(STATUS_REQ, { detail: '1' }));
   ask();

@@ -270,31 +270,76 @@ console.log('时区补丁检查通过');
   console.log('gen-rules 顺序分段与覆盖检查通过');
 }
 
-// background.js：仅忽略标签页已关闭错误，其余错误打印 warn
+// background.js：documentLifecycle 过滤、仅忽略标签页已关闭错误
 {
+  const flush = () => new Promise(r => setImmediate(r));
   let listener;
   const warns = [];
+  let iconCalls = 0;
   let nextErr = null;
   const bgCtx = vm.createContext({
     console: { warn: (...a) => warns.push(a) },
     chrome: {
       runtime: { onMessage: { addListener: (fn) => { listener = fn; } } },
       action: {
-        setIcon: () => Promise.reject(nextErr),
+        setIcon: () => { iconCalls++; return nextErr ? Promise.reject(nextErr) : Promise.resolve(); },
         setTitle: () => Promise.resolve(),
       },
     },
   });
   vm.runInContext(read('src/background.js'), bgCtx);
+  listener('🇺🇸 pre', { tab: { id: 1 }, frameId: 0, documentLifecycle: 'prerender' });
+  await flush();
+  assert.equal(iconCalls, 0, 'prerender 消息不应改写图标');
   nextErr = new Error('No tab with id: 42.');
-  listener('🇺🇸 ok', { tab: { id: 42 }, frameId: 0 });
-  await Promise.resolve();
+  listener('🇺🇸 ok', { tab: { id: 42 }, frameId: 0, documentLifecycle: 'active' });
+  await flush();
   assert.equal(warns.length, 0, '已关闭标签页错误不应告警');
   nextErr = new Error('Failed to load icon');
   listener('🇺🇸 ok', { tab: { id: 43 }, frameId: 0 });
-  await Promise.resolve();
+  await flush();
   assert.equal(warns.length, 1, '其他 setIcon 错误应打印 warn');
-  console.log('background.js 错误过滤检查通过');
+  console.log('background.js 生命周期与错误过滤检查通过');
+}
+
+// status.js：预渲染延迟上报、仅 bfcache(persisted) 重报、上下文失效后摘除监听
+{
+  const mkTarget = () => {
+    const map = new Map();
+    return {
+      _map: map,
+      addEventListener(t, fn) { (map.get(t) || map.set(t, new Set()).get(t)).add(fn); },
+      removeEventListener(t, fn) { map.get(t)?.delete(fn); },
+      dispatchEvent(ev) { for (const fn of [...(map.get(ev.type) || [])]) fn(ev); return true; },
+    };
+  };
+  const win = mkTarget();
+  const doc = Object.assign(mkTarget(), { prerendering: true });
+  const sent = [];
+  const runtime = { id: 'ext-id', sendMessage: (m) => { sent.push(m); return Promise.resolve(); } };
+  const sCtx = vm.createContext({
+    window: win, document: doc, chrome: { runtime },
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
+      preventDefault() {}
+    },
+    setInterval, clearInterval,
+  });
+  doc.addEventListener('v8m2qk7r.q', () => doc.dispatchEvent(new sCtx.CustomEvent('v8m2qk7r.r', { detail: '🇺🇸 ok' })));
+  vm.runInContext(read('src/status.js'), sCtx);
+  assert.equal(sent.length, 0, 'prerendering 期间不应上报');
+  doc.prerendering = false;
+  doc.dispatchEvent({ type: 'prerenderingchange' });
+  assert.deepEqual(sent, ['🇺🇸 ok']);
+  win.dispatchEvent({ type: 'pageshow', persisted: false });
+  assert.equal(sent.length, 1, '普通 pageshow 不应重复上报');
+  win.dispatchEvent({ type: 'pageshow', persisted: true });
+  assert.equal(sent.length, 2, 'bfcache 恢复应重报');
+  runtime.id = undefined;
+  win.dispatchEvent({ type: 'pageshow', persisted: true });
+  assert.equal(sent.length, 2);
+  assert.equal(win._map.get('pageshow').size, 0, '上下文失效后应摘除监听');
+  console.log('status.js 生命周期重报检查通过');
 }
 
 if (existsSync(root + 'rules/zh-accept-language.json')) {

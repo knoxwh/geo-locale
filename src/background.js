@@ -17,6 +17,7 @@ const ignoreClosedTab = (op) => (err) => {
 
 chrome.runtime.onMessage.addListener((label, sender) => {
   if (!sender.tab || sender.frameId !== 0 || typeof label !== 'string') return;
+  if (sender.documentLifecycle && sender.documentLifecycle !== 'active') return;
   const tabId = sender.tab.id;
   // 状态由 label 的开头区分（见 src/geo-locale.js 的 buildStatusLabel）：🇺🇸 已伪装，🇨🇳 直连，其余（⚠️）补丁失败
   const state = label.startsWith('🇺🇸') ? 'spoof'
