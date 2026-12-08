@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 16px 简化版：同样的渐变底，只留地球外圈和两根指针 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF8A3D"/>
+      <stop offset="0.45" stop-color="#FF3D8B"/>
+      <stop offset="1" stop-color="#5B5CFF"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="16" height="16" rx="3.5" fill="url(#bg)"/>
+  <circle cx="8" cy="8" r="5" fill="none" stroke="#FFFFFF" stroke-width="1.5"/>
+  <path d="M8 8V5M8 8l2 1.5" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

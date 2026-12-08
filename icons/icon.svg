@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- geo-locale：渐变圆角方块（粉/洋红、暖橙、蓝紫）+ 白色地球与时钟指针 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF8A3D"/>
+      <stop offset="0.45" stop-color="#FF3D8B"/>
+      <stop offset="1" stop-color="#5B5CFF"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.85" cy="0.1" r="0.7">
+      <stop offset="0" stop-color="#FFB86B" stop-opacity="0.7"/>
+      <stop offset="1" stop-color="#FFB86B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#gloss)"/>
+  <g fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="64" cy="64" r="36" stroke-width="7"/>
+    <ellipse cx="64" cy="64" rx="15" ry="36" stroke-width="5" stroke-opacity="0.75"/>
+    <path d="M29 64h70" stroke-width="5" stroke-opacity="0.75"/>
+  </g>
+  <g stroke="#FFFFFF" stroke-width="8" stroke-linecap="round">
+    <path d="M64 64V44M64 64l14 9"/>
+  </g>
+  <circle cx="64" cy="64" r="5.5" fill="#FFFFFF"/>
+</svg>

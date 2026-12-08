@@ -3,6 +3,12 @@
   "name": "Geo Locale",
   "version": "1.0.0",
   "description": "按地区切换时区和语言：国外站点伪装成 America/New_York 时区，国内和内网站点用中文",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "declarativeNetRequest"
   ],
@@ -13,7 +19,13 @@
     "service_worker": "src/background.js"
   },
   "action": {
-    "default_title": "Geo Locale"
+    "default_title": "Geo Locale",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "declarative_net_request": {
     "rule_resources": [
