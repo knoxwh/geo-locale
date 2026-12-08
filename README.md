@@ -2,32 +2,40 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Chrome (MV3) extension that makes pages see `America/New_York` as the browser timezone, except on
-Chinese and intranet sites. Which sites are spoofed is decided by Clash-style rules
-(`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/fake-timezone.js`.
+Chrome (MV3) extension that switches timezone and language by region, using Clash-style rules
+(`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/fake-timezone.js`:
+
+- **SPOOF** (everything else): pages see the timezone `America/New_York`; language is left to the browser.
+- **DIRECT** (Chinese and intranet sites): timezone is left alone; pages see `zh-CN` as their language
+  (`navigator.language(s)`, the default locale of `Intl` / `toLocale*`) and requests send
+  `Accept-Language: zh-CN,zh;q=0.9`.
+
 Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake Timezone" v2.3.
 
 ## How it works
 
 - `src/fake-timezone.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
-  frames, so it patches the page's real `Date` / `Intl`. Same-origin iframes are patched too; workers
-  are off by default (`PATCH_WORKERS`). Known limits are listed at the end of the file.
+  frames, so it patches the page's real `Date` / `Intl` / `navigator`. Same-origin iframes are patched
+  too; workers are off by default (`PATCH_WORKERS`). Known limits are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
   by `GEOSITE,cn`. It loads right before the main script; the script takes it and deletes the global.
 - Your own rules (company intranet etc.) live in `src/user-rules.js`, which is git-ignored and checked
-  before the built-in rules. `manifest.json` is generated locally from `manifest.template.json`, and
-  its `exclude_matches` come from the hand-written DIRECT rules (yours plus the built-in ones), so on
-  those sites nothing is injected at all. Chrome match patterns without a port match every port, and `*.x`
-  includes `x`, so `*://*.example.com/*` also covers `http://jira.example.com:8090/`.
-- Toolbar badge, per tab: **US** (green) = spoofed, **CN** (grey) = injected but DIRECT (e.g.
-  `GEOSITE,cn`), **!** = should spoof but the patch failed, nothing = not injected. Hover for host,
-  matched rule and timezone. `src/status.js` (isolated world) asks the main-world script over a
-  `CustomEvent` and forwards the answer to `src/background.js`.
+  before the built-in rules.
+- `Accept-Language` is set by a declarativeNetRequest static ruleset, `rules/zh-accept-language.json`
+  (git-ignored, generated): one rule whose `requestDomains` are the CN list plus the domains of the
+  DIRECT `DOMAIN-SUFFIX` / `DOMAIN` / single-IP rules (~109k entries; Chrome accepts it). It goes by the
+  domain of each request, so a third-party request from a Chinese page keeps the browser's header,
+  and a request to a Chinese domain from any page gets `zh-CN`. IP ranges, `DOMAIN-KEYWORD` and
+  `DOMAIN-REGEX` rules can't be expressed there, so on those sites only the in-page language changes.
+- Toolbar badge, per tab: **US** (green) = spoofed, **CN** (grey) = DIRECT, **!** = should spoof but
+  the patch failed, nothing = not injected. Hover for host, matched rule and timezone.
+  `src/status.js` (isolated world) asks the main-world script over a `CustomEvent` and forwards the
+  answer to `src/background.js`.
 
 ## Install
 
-1. `node scripts/gen-excludes.mjs` (creates `src/user-rules.js` from `src/user-rules.example.js` if
-   missing, and writes `manifest.json`).
+1. `node scripts/gen-rules.mjs` (creates `src/user-rules.js` from `src/user-rules.example.js` if
+   missing, and writes `rules/zh-accept-language.json`).
 2. `chrome://extensions` → turn on **Developer mode** → **Load unpacked** → pick this folder.
 3. If the Tampermonkey scripts "Fake Timezone" / "Fake Timezone 状态" are installed, disable them, or
    both will patch the same pages.
@@ -39,8 +47,8 @@ Put your own rules in `src/user-rules.js` (template: `src/user-rules.example.js`
 `RULES` in `src/fake-timezone.js`. Then:
 
 ```sh
-node scripts/gen-excludes.mjs   # regenerate manifest.json
-node test/test.mjs              # rule checks + manifest/rules in sync
+node scripts/gen-rules.mjs   # regenerate rules/zh-accept-language.json
+node test/test.mjs           # rule and language checks + ruleset in sync
 ```
 
 and click the reload button of the extension in `chrome://extensions`.
@@ -50,6 +58,7 @@ and click the reload button of the extension in `chrome://extensions`.
 ```sh
 node scripts/gen-cn-domains.mjs                       # fetch direct.txt, write src/cn-domains.js
 node scripts/gen-cn-domains.mjs src/cn-domains.js ./direct.txt   # or from a local file
+node scripts/gen-rules.mjs
 ```
 
 Needs Node 18+.

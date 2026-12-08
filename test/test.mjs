@@ -1,12 +1,13 @@
 // 用法：node test/test.mjs
 // 1. 在 vm 里加载域名表、用户规则模板 src/user-rules.example.js 和主脚本（不打补丁），检查若干主机名的判定和命中规则；
-// 2. 检查 manifest.json（如已生成）的 exclude_matches 与 src/user-rules.js + 内置规则生成的一致；
-// 3. 检查域名表和用户规则的全局变量被主脚本取走后删掉。
+// 2. 检查域名表和用户规则的全局变量被主脚本取走后删掉；
+// 3. 在独立的 vm 环境里检查语言补丁（DIRECT）和只改时区（SPOOF）时语言不动；
+// 4. 检查 rules/zh-accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { generateExcludes } from '../scripts/gen-excludes.mjs';
+import { buildRuleset, directDomains } from '../scripts/gen-rules.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (f) => readFileSync(root + f, 'utf8');
@@ -41,14 +42,42 @@ assert.equal(T.COMPILED_RULES.filter(r => r.type === 'GEOSITE').length, 1);
 assert.equal(typeof ctx.CN_DOMAINS, 'undefined', 'CN_DOMAINS 应已从全局删除');
 assert.equal(typeof ctx.FAKE_TZ_USER_RULES, 'undefined', 'FAKE_TZ_USER_RULES 应已从全局删除');
 
-if (existsSync(root + 'manifest.json')) {
-  const manifest = JSON.parse(read('manifest.json'));
-  const expected = generateExcludes();
-  for (const cs of manifest.content_scripts) {
-    assert.deepEqual(cs.exclude_matches, expected, 'manifest.json 的 exclude_matches 过期，运行 node scripts/gen-excludes.mjs');
-  }
-  console.log('exclude_matches', expected.length, '条，与规则一致');
+// 语言补丁：vm 环境有自己的内置对象，补丁不会影响本进程
+function realm(tz, langs) {
+  const c = vm.createContext({ __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' } });
+  vm.runInContext(`globalThis.Navigator = class Navigator { get language() { return 'en-US'; } get languages() { return ['en-US', 'en']; } };
+    var navigator = new Navigator();`, c);
+  vm.runInContext(read('src/fake-timezone.js'), c);
+  vm.runInContext(`__FAKE_TZ_TEST__.patchRealm(globalThis, ${JSON.stringify(tz)}, undefined, ${JSON.stringify(langs)})`, c);
+  return (expr) => vm.runInContext(expr, c);
+}
+const zh = realm(null, ['zh-CN', 'zh']);
+assert.equal(zh('navigator.language'), 'zh-CN');
+assert.equal(zh('navigator.languages.join()'), 'zh-CN,zh');
+assert.equal(zh('Object.isFrozen(navigator.languages) && navigator.languages === navigator.languages'), true);
+assert.equal(zh('new Intl.DateTimeFormat().resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('Intl.NumberFormat().resolvedOptions().locale'), 'zh-CN'); // 不带 new 也行
+assert.equal(zh('new Intl.Collator().resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.NumberFormat("en-US").resolvedOptions().locale'), 'en-US'); // 显式传了的不动
+assert.equal(zh('new Date(0).toLocaleDateString("en-US", { timeZone: "UTC" })'), '1/1/1970');
+assert.equal(zh('new Date(0).toLocaleDateString(undefined, { timeZone: "UTC" })'), '1970/1/1');
+assert.equal(zh('(1234.5).toLocaleString()'), new Intl.NumberFormat('zh-CN').format(1234.5));
+assert.equal(zh('Intl.DateTimeFormat().resolvedOptions().timeZone'), Intl.DateTimeFormat().resolvedOptions().timeZone); // 时区不动
+assert.equal(zh('Function.prototype.toString.call(Intl.NumberFormat)'), 'function NumberFormat() { [native code] }');
+assert.equal(zh('String(Object.getOwnPropertyDescriptor(Navigator.prototype, "language").get)'), 'function get language() { [native code] }');
+assert.equal(zh('Intl.DisplayNames.length'), 2);
+assert.equal(zh('"a".localeCompare.length'), 1);
+assert.equal(zh('try { Intl.PluralRules(); "no error" } catch (e) { e instanceof TypeError }'), true);
+const us = realm('America/New_York', null);
+assert.equal(us('navigator.language'), 'en-US'); // SPOOF 只改时区
+assert.equal(us('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
+console.log('语言补丁检查通过');
+
+if (existsSync(root + 'rules/zh-accept-language.json')) {
+  assert.deepEqual(JSON.parse(read('rules/zh-accept-language.json')), buildRuleset(directDomains()),
+    'rules/zh-accept-language.json 过期，运行 node scripts/gen-rules.mjs');
+  console.log('rules/zh-accept-language.json 与规则一致');
 } else {
-  console.log('manifest.json 未生成，跳过一致性检查（运行 node scripts/gen-excludes.mjs）');
+  console.log('rules/zh-accept-language.json 未生成，跳过一致性检查（运行 node scripts/gen-rules.mjs）');
 }
 console.log('全部通过');

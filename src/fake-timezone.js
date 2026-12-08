@@ -1,9 +1,9 @@
 /*
  * ========================= 使用说明 =========================
  * 1. 是否伪装由页面 location.hostname 在运行时按 RULES 判断。
- *    manifest.json 的 exclude_matches 由 scripts/gen-excludes.mjs 从下面手写的 DIRECT 规则生成，
+ *    改 Accept-Language 的 rules/zh-accept-language.json 由 scripts/gen-rules.mjs 从 DIRECT 规则和国内域名表生成，
  *    改了 RULES 要重新运行它（node test/test.mjs 会检查两者是否一致）。
- *    - DIRECT：什么都不改，页面看到的就是系统真实时区。
+ *    - DIRECT：时区不动，页面看到的就是系统真实时区；语言改成 DIRECT_LANGUAGES。
  *    - SPOOF ：伪装成 TARGET_TZ；也可写 SPOOF:Europe/London 指定别的时区。
  * 2. RULES 写法与 Clash 一致：'类型,值,策略'，从上往下，先命中先生效。
  *    支持的类型：
@@ -34,6 +34,9 @@
 
   /** 默认伪装的时区（规则里写 SPOOF 就用它） */
   const TARGET_TZ = 'America/New_York';
+
+  /** 直连（DIRECT）站点上页面看到的语言：navigator.language(s) 与 Intl / toLocale* 的默认语言。时区不动 */
+  const DIRECT_LANGUAGES = ['zh-CN', 'zh'];
 
   /** 给同源 iframe（含 about:blank / srcdoc）补丁 */
   const PATCH_IFRAMES = true;
@@ -339,8 +342,10 @@
    * @param tz     目标时区，如 'America/New_York'
    * @param shared 可选：{ sources: WeakMap, realms: WeakSet }，同一页面的多个 window 共用，
    *               这样跨 iframe 调用 Function.prototype.toString 也能伪装
+   * @param langs  可选：如 ['zh-CN', 'zh']，改 navigator.language(s) 和 Intl / toLocale* 的默认语言；
+   *               tz 为 null 时只改语言
    */
-  function patchRealm(win, tz, shared) {
+  function patchRealm(win, tz, shared, langs) {
     'use strict';
     shared = shared || { sources: new WeakMap(), realms: new WeakSet() };
 
@@ -372,6 +377,9 @@
       });
     }
 
+    if (langs) patchLanguage(langs);
+    if (!tz) { hookToString(); return; }
+
     // ---------- 保存原生实现（补丁之前） ----------
 
     const getTime = DateProto.getTime;
@@ -385,7 +393,6 @@
     };
     const NativeDTF = win.Intl.DateTimeFormat;
     const formatToParts = NativeDTF.prototype.formatToParts;
-    const nativeFnToString = win.Function.prototype.toString;
 
     // ---------- 核心：时间戳 <-> 目标时区的本地时间 ----------
 
@@ -782,15 +789,77 @@
       }
     }
 
+    hookToString();
+
+    // ---------- 语言：navigator.language(s)，以及没传 locales 时 Intl / toLocale* 的默认语言 ----------
+
+    function patchLanguage(langs) {
+      const lang = langs[0];
+      const frozen = Object.freeze(langs.slice());
+
+      const NavProto = (win.Navigator || win.WorkerNavigator || {}).prototype; // worker 里是 WorkerNavigator
+      const getters = { get language() { return lang; }, get languages() { return frozen; } };
+      for (const key of ['language', 'languages']) {
+        const old = NavProto && Object.getOwnPropertyDescriptor(NavProto, key);
+        if (!old || !old.get) continue;
+        const get = disguise(Object.getOwnPropertyDescriptor(getters, key).get); // name 为 'get language'
+        Object.defineProperty(NavProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
+      }
+
+      // Intl 构造函数：第一个参数 locales 没传时补上 lang
+      for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat',
+        'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
+        const Native = win.Intl[name];
+        if (typeof Native !== 'function') continue;
+        const callable = name === 'DateTimeFormat' || name === 'NumberFormat' || name === 'Collator'; // 这三个可以不带 new
+        const Fake = { [name]: function () {
+          if (!new.target && !callable) return Reflect.apply(Native, this, arguments); // 让原生去报 "requires 'new'"
+          const args = [];
+          for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+          if (args[0] === undefined) args[0] = lang;
+          return Reflect.construct(Native, args, new.target || Fake);
+        } }[name];
+        Object.defineProperty(Fake, 'length', { value: Native.length });
+        Object.setPrototypeOf(Fake, Object.getPrototypeOf(Native));
+        Object.defineProperty(Fake, 'supportedLocalesOf', Object.getOwnPropertyDescriptor(Native, 'supportedLocalesOf'));
+        Object.defineProperty(Fake, 'prototype', {
+          value: Native.prototype, writable: false, enumerable: false, configurable: false,
+        });
+        install(Native.prototype, 'constructor', disguise(Fake));
+        install(win.Intl, name, Fake);
+      }
+
+      // toLocale* / localeCompare：第 index 个参数 locales 没传时补上 lang
+      function defaultLocale(proto, key, index) {
+        const orig = proto && proto[key];
+        if (typeof orig !== 'function') return;
+        const holder = { [key]() {
+          const args = [];
+          for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+          if (args[index] === undefined) args[index] = lang;
+          return Reflect.apply(orig, this, args);
+        } };
+        Object.defineProperty(holder[key], 'length', { value: orig.length });
+        install(proto, key, disguise(holder[key]));
+      }
+      for (const key of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) defaultLocale(DateProto, key, 0);
+      defaultLocale(win.Number.prototype, 'toLocaleString', 0);
+      defaultLocale(win.BigInt && win.BigInt.prototype, 'toLocaleString', 0);
+      defaultLocale(win.String.prototype, 'localeCompare', 1);
+    }
+
     // ---------- Function.prototype.toString：被替换的函数显示成原生 ----------
 
-    const holder = {
-      toString() {
-        const s = shared.sources.get(this);
-        return s !== undefined ? s : Reflect.apply(nativeFnToString, this, []);
-      },
-    };
-    install(win.Function.prototype, 'toString', disguise(holder.toString));
+    function hookToString() {
+      const nativeFnToString = win.Function.prototype.toString;
+      const holder = {
+        toString() {
+          const s = shared.sources.get(this);
+          return s !== undefined ? s : Reflect.apply(nativeFnToString, this, []);
+        },
+      };
+      install(win.Function.prototype, 'toString', disguise(holder.toString));
+    }
   }
 
   // ======================================================================
@@ -798,7 +867,7 @@
   // ======================================================================
 
   /** 给同源 iframe 补丁：getter 钩子 + MutationObserver，尽力而为 */
-  function hookFrames(win, tz, shared) {
+  function hookFrames(win, tz, shared, langs) {
     const proto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
     if (!proto || shared.hooked.has(proto)) return;
     shared.hooked.add(proto);
@@ -807,8 +876,8 @@
     function patchWindow(w) {
       try {
         if (!w) return;
-        patchRealm(w, tz, shared); // 跨域 iframe 访问 w.Date 会抛 SecurityError，直接放弃
-        hookFrames(w, tz, shared); // iframe 里面再嵌的 iframe 也处理
+        patchRealm(w, tz, shared, langs); // 跨域 iframe 访问 w.Date 会抛 SecurityError，直接放弃
+        hookFrames(w, tz, shared, langs); // iframe 里面再嵌的 iframe 也处理
       } catch (e) { /* 跨域或已销毁，忽略 */ }
     }
 
@@ -846,8 +915,8 @@
   }
 
   /** 把补丁源码生成成可以放进 Worker 的脚本文本 */
-  function buildWorkerPatchSource(tz, patchFnSource) {
-    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ');\n';
+  function buildWorkerPatchSource(tz, langs, patchFnSource) {
+    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', undefined, ' + JSON.stringify(langs) + ');\n';
   }
 
   /** 包装 Worker 构造函数：同源脚本用 Blob 包一层，先跑补丁再加载原脚本 */
@@ -900,29 +969,33 @@
   if (typeof __FAKE_TZ_TEST__ === 'object' && __FAKE_TZ_TEST__) {
     Object.assign(__FAKE_TZ_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
-      buildWorkerPatchSource: (tz) => buildWorkerPatchSource(tz, nativeFnToString.call(patchRealm)),
+      buildWorkerPatchSource: (tz, langs) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)),
     });
     if (__FAKE_TZ_TEST__.noInstall) return;
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
-  let applied = false; // 是否真的打上了伪装补丁
-  if (policy.mode === 'SPOOF') {
+  // SPOOF：只改时区（语言保持浏览器自己的）；DIRECT：时区不动，只把语言改成 DIRECT_LANGUAGES。
+  // about:blank 等没有主机名的页面不动（由父页面的 iframe 钩子处理）
+  const tz = policy.mode === 'SPOOF' ? policy.tz : null;
+  const langs = policy.mode === 'DIRECT' && policy.host ? DIRECT_LANGUAGES : null;
+  let applied = false; // 是否真的打上了补丁
+  if (tz || langs) {
     const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
     try {
-      patchRealm(globalThis, policy.tz, shared);
+      patchRealm(globalThis, tz, shared, langs);
       applied = true;
     } catch (e) {
       console.warn('[Fake Timezone] 补丁失败: ' + e.message);
     }
     if (applied && typeof window !== 'undefined' && window === globalThis) {
-      if (PATCH_IFRAMES) hookFrames(window, policy.tz, shared);
+      if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs);
       if (PATCH_WORKERS) {
-        hookWorkers(window, policy.tz, shared, buildWorkerPatchSource(policy.tz, nativeFnToString.call(patchRealm)));
+        hookWorkers(window, tz, shared, buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)));
       }
     }
   }
-  // DIRECT：一点都不改。无论是否伪装，都回答状态脚本的询问（见下）
+  // 无论哪种情况，都回答状态脚本的询问（见下）
   installStatusResponder(buildStatusLabel(policy, applied));
 
   // ======================================================================

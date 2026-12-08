@@ -2,19 +2,33 @@
   "manifest_version": 3,
   "name": "Fake Timezone",
   "version": "1.0.0",
-  "description": "按 Clash 风格规则，把非国内、非内网站点的浏览器时区伪装成 America/New_York",
+  "description": "按地区切换时区和语言：国外站点伪装成 America/New_York 时区，国内和内网站点用中文",
+  "permissions": [
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "*://*/*"
+  ],
   "background": {
     "service_worker": "src/background.js"
   },
   "action": {
     "default_title": "Fake Timezone"
   },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "zh_accept_language",
+        "enabled": true,
+        "path": "rules/zh-accept-language.json"
+      }
+    ]
+  },
   "content_scripts": [
     {
       "matches": [
         "*://*/*"
       ],
-      "exclude_matches": [],
       "js": [
         "src/cn-domains.js",
         "src/user-rules.js",
@@ -29,7 +43,6 @@
       "matches": [
         "*://*/*"
       ],
-      "exclude_matches": [],
       "js": [
         "src/status.js"
       ],
