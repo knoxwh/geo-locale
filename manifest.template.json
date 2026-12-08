@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Fake Timezone",
+  "version": "1.0.0",
+  "description": "按 Clash 风格规则，把非国内、非内网站点的浏览器时区伪装成 America/New_York",
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "action": {
+    "default_title": "Fake Timezone"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "exclude_matches": [],
+      "js": [
+        "src/cn-domains.js",
+        "src/user-rules.js",
+        "src/fake-timezone.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_origin_as_fallback": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*/*"
+      ],
+      "exclude_matches": [],
+      "js": [
+        "src/status.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+.DS_Store
+
+# 本机生成 / generated locally: node scripts/gen-excludes.mjs
+manifest.json
+src/user-rules.js
