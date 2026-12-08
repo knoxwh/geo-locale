@@ -30,7 +30,7 @@ export function directDomains(userRulesFile = 'src/user-rules.js') {
     if (r.type === 'DOMAIN-SUFFIX' || r.type === 'DOMAIN') out.add(value.toLowerCase().replace(/^\.+/, ''));
     else if (r.type === 'IP-CIDR' && value.endsWith('/32')) out.add(value.slice(0, -3));
   }
-  for (const list of Object.values(cn)) for (const d of list.split('\n')) if (d) out.add(d);
+  for (const list of Object.values(cn)) for (const d of list.split(' ')) if (d) out.add(d);
   return [...out].sort();
 }
 

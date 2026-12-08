@@ -276,22 +276,26 @@
         return { source: src, type, policy, test: (host, ip) => !!ip && inCidr(ip) };
       }
       case 'GEOSITE': {
-        // 查 src/cn-domains.js 的 CN_DB（按「倒数第二级标签首字符」分桶，单级后缀在 _tld）
+        // 查 src/cn-domains.js 的 CN_DB：按「倒数第二级标签首字符」分桶，单级后缀在 _tld；
+        // 桶是「首尾和域名之间各一个空格」的字符串，用 includes(' 域名 ') 查（空格不会出现在主机名里）。
         // value 目前只支持 cn；表没加载成功时一律不命中
+        if (!CN_DB || value.toLowerCase() !== 'cn') return { source: src, type, policy, test: () => false };
         return {
           source: src, type, policy,
           test: (host, ip) => {
-            const db = CN_DB;
-            if (ip || !db || String(value).toLowerCase() !== 'cn') return false;
-            const labels = host.split('.');
+            if (ip) return false;
             // 两级及以上的各级后缀，倒数第二级标签都一样，所以共用一个桶
-            const bucket = labels.length >= 2 ? db[labels[labels.length - 2][0]] : null;
-            for (let i = 0; i < labels.length; i++) {
-              const h = labels.slice(i).join('.');
-              const list = i === labels.length - 1 ? db._tld : bucket; // 最后一级查 _tld
-              if (list && list.includes('\n' + h + '\n')) return true;
+            const lastDot = host.lastIndexOf('.');
+            const prevDot = lastDot > 0 ? host.lastIndexOf('.', lastDot - 1) : -1;
+            const bucket = lastDot < 0 ? null : CN_DB[host[prevDot + 1]];
+            // 从完整主机名开始，逐级去掉最左边的标签，查每一级后缀；最后一级（顶级域）查 _tld
+            for (let i = 0; ;) {
+              const list = i > lastDot ? CN_DB._tld : bucket;
+              if (list && list.includes(' ' + host.slice(i) + ' ')) return true;
+              const dot = host.indexOf('.', i);
+              if (dot < 0) return false;
+              i = dot + 1;
             }
-            return false;
           },
         };
       }

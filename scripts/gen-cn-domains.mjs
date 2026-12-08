@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // 用法：node scripts/gen-cn-domains.mjs [输出文件，默认 src/cn-domains.js] [源 URL 或本地文件]
-// 从 Loyalsoldier clash-rules 的 direct.txt 生成 src/fake-timezone.js 用的分桶域名表。
+// 从 Loyalsoldier clash-rules 的 direct.txt 生成 src/geo-locale.js 的 GEOSITE,cn 用的分桶域名表。
+// 每个桶是一个字符串：域名之间、首尾各一个空格（主脚本用 includes(' 域名 ') 查）。
+// 不用换行：字符串字面量里的 \n 转义会让 V8 解析慢近一倍；域名里不会出现空格，所以不会误匹配。
 import { writeFileSync, readFileSync } from 'node:fs';
 
 const OUT = process.argv[2] || 'src/cn-domains.js';
@@ -30,7 +32,7 @@ const buckets = {};
 for (const d of [...set].sort()) (buckets[bucketKey(d)] ||= []).push(d);
 
 const keys = Object.keys(buckets).sort();
-const body = keys.map(k => `  ${JSON.stringify(k)}: ${JSON.stringify('\n' + buckets[k].join('\n') + '\n')}`).join(',\n');
+const body = keys.map(k => `  ${JSON.stringify(k)}: ${JSON.stringify(' ' + buckets[k].join(' ') + ' ')}`).join(',\n');
 const out = `// 自动生成，勿手改。来源：${SRC}\n// 生成时间：${new Date().toISOString()}，共 ${set.size} 条，${keys.length} 个桶\nglobalThis.CN_DOMAINS = {\n${body}\n};\n`;
 writeFileSync(OUT, out);
 console.log(`写入 ${OUT}: ${set.size} 条域名, ${keys.length} 个桶, ${(Buffer.byteLength(out) / 1024 / 1024).toFixed(2)} MB`);

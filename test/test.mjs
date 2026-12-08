@@ -1,8 +1,9 @@
 // 用法：node test/test.mjs
 // 1. 在 vm 里加载域名表、用户规则模板 src/user-rules.example.js 和主脚本（不打补丁），检查若干主机名的判定和命中规则；
 // 2. 检查域名表和用户规则的全局变量被主脚本取走后删掉；
-// 3. 在独立的 vm 环境里检查语言补丁（DIRECT）和只改时区（SPOOF）时语言不动；
-// 4. 检查 rules/zh-accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
+// 3. 在独立的 vm 环境里检查语言补丁（DIRECT）和只改时区（SPOOF）时语言不动，以及时区补丁的输出；
+// 4. 对比 GEOSITE 查询和朴素实现；
+// 5. 检查 rules/zh-accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,7 @@ const read = (f) => readFileSync(root + f, 'utf8');
 
 const ctx = vm.createContext({ console, __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' }, Intl, BigInt });
 vm.runInContext(read('src/cn-domains.js'), ctx);
+const cnTable = JSON.parse(JSON.stringify(ctx.CN_DOMAINS)); // 主脚本会把全局的表删掉，先留一份给 GEOSITE 对比用
 vm.runInContext(read('src/user-rules.example.js'), ctx);
 vm.runInContext(read('src/geo-locale.js'), ctx);
 const T = ctx.__FAKE_TZ_TEST__;
@@ -72,6 +74,53 @@ const us = realm('America/New_York', null);
 assert.equal(us('navigator.language'), 'en-US'); // SPOOF 只改时区
 assert.equal(us('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
 console.log('语言补丁检查通过');
+
+// 时区补丁：期望值是补丁在 Chrome 里与原生逐字核对过的输出（见 src/geo-locale.js 末尾「已知限制」4），改 Date 相关代码后用它防回归
+const tzGolden = {
+  'America/New_York': [
+    ["new Date(2024,6,1,12).toString()", "Mon Jul 01 2024 12:00:00 GMT-0400 (Eastern Daylight Time)"],
+    ["new Date(0).toString()", "Wed Dec 31 1969 19:00:00 GMT-0500 (Eastern Standard Time)"],
+    ["new Date(1.7e12).getTimezoneOffset()", "300"],
+    ["new Date(-1e12).toString()", "Sun Apr 24 1938 18:13:20 GMT-0400 (Eastern Daylight Time)"],
+    ["new Date(2024,2,10,2,30).toString()", "Sun Mar 10 2024 03:30:00 GMT-0400 (Eastern Daylight Time)"],
+    ["new Date(2024,10,3,1,30).toISOString()", "2024-11-03T05:30:00.000Z"],
+    ["new Date(\"2024-03-01T10:00:00\").toISOString()", "2024-03-01T15:00:00.000Z"],
+    ["new Date(\"2024-03-01\").toISOString()", "2024-03-01T00:00:00.000Z"],
+    ["new Date(new Date(1.7e12)).getTime()", "1700000000000"],
+    ["new Date({valueOf(){return 1.7e12}}).getTime()", "1700000000000"],
+    ["new Date(\"1.7e12\").getTime()", "NaN"],
+    ["new Date(NaN).getHours()", "NaN"],
+    ["new Date(1.7e12).toLocaleString(\"en-US\")", "11/14/2023, 5:13:20 PM"],
+    ["(()=>{const d=new Date(2024,0,31);d.setMonth(1);return d.toISOString()})()", "2024-03-02T05:00:00.000Z"],
+  ],
+  'Australia/Lord_Howe': [
+    ["new Date(2024,6,1,12).toString()", "Mon Jul 01 2024 12:00:00 GMT+1030 (Lord Howe Standard Time)"],
+    ["new Date(0).toString()", "Thu Jan 01 1970 10:00:00 GMT+1000 (Lord Howe Standard Time)"],
+  ],
+};
+for (const [tz, rows] of Object.entries(tzGolden)) {
+  const r = realm(tz, null);
+  for (const [expr, want] of rows) assert.equal(String(r(expr)), want, tz + ' ' + expr);
+}
+console.log('时区补丁检查通过');
+
+// GEOSITE 查询：和「整表读进 Set、逐级去掉最左标签」的朴素实现逐个对比
+{
+  const set = new Set();
+  for (const list of Object.values(cnTable)) for (const d of list.split(' ')) if (d) set.add(d);
+  const naive = (host) => {
+    const labels = host.split('.');
+    for (let i = 0; i < labels.length; i++) if (set.has(labels.slice(i).join('.'))) return true;
+    return false;
+  };
+  const all = [...set];
+  const hosts = ['', 'cn', 'com', '.com', 'a..b', 'x.', 'www.google.com', 'a.b.c.d.example.co.uk'];
+  for (let i = 0; i < all.length; i += 37) hosts.push(all[i], 'sub.' + all[i], 'x-' + all[i], all[i] + '.invalid-tail');
+  const geo = T.COMPILED_RULES.find(r => r.type === 'GEOSITE');
+  for (const h of hosts) assert.equal(geo.test(h, null), naive(h), 'GEOSITE ' + h);
+  assert.equal(geo.test('baidu.com', { v: 4, n: 0n }), false, 'IP 主机名不查域名表');
+  console.log('GEOSITE 查询与朴素实现一致（' + hosts.length + ' 个主机名）');
+}
 
 if (existsSync(root + 'rules/zh-accept-language.json')) {
   assert.deepEqual(JSON.parse(read('rules/zh-accept-language.json')), buildRuleset(directDomains()),
