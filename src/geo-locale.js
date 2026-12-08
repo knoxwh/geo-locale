@@ -148,10 +148,14 @@
     const m = /^spoof(?::(.+))?$/i.exec(t);
     if (!m) return null;
     const tz = m[1] ? m[1].trim() : TARGET_TZ;
-    try {
-      new NativeDTF('en-US', { timeZone: tz });
-    } catch (e) {
-      return null; // 时区名不存在
+    // 内置默认时区不用校验：第一次创建 Intl.DateTimeFormat 要加载 ICU 时区数据，实测每个页面白白多花约 7ms；
+    // 只有用户在规则里写了别的时区（SPOOF:xxx）才校验
+    if (tz !== TARGET_TZ) {
+      try {
+        new NativeDTF('en-US', { timeZone: tz });
+      } catch (e) {
+        return null; // 时区名不存在
+      }
     }
     return { mode: 'SPOOF', tz };
   }
@@ -260,7 +264,8 @@
       }
       case 'DOMAIN-SUFFIX': {
         const v = value.toLowerCase().replace(/^\.+/, '');
-        return { source: src, type, policy, test: (host, ip) => !ip && (host === v || host.endsWith('.' + v)) };
+        const dotV = '.' + v; // 提前拼好，匹配时不用每次新建字符串
+        return { source: src, type, policy, test: (host, ip) => !ip && (host === v || host.endsWith(dotV)) };
       }
       case 'DOMAIN-KEYWORD': {
         const v = value.toLowerCase();
@@ -400,13 +405,16 @@
 
     // ---------- 核心：时间戳 <-> 目标时区的本地时间 ----------
 
+    // 三个格式化器第一次用到时才创建：每个页面和 iframe 都会走到这里，但很多页面根本不读日期；
+    // 时区名只在 toString 系列里用，更少见。
+    const lazy = (make) => { let v = null; return () => v || (v = make()); };
     // 只用一次 formatToParts 取出年月日时分秒，不依赖星期缩写、longOffset 等
-    const dtfFields = new NativeDTF('en-US', {
+    const dtfFields = lazy(() => new NativeDTF('en-US', {
       timeZone: tz, era: 'short', year: 'numeric', month: 'numeric', day: 'numeric',
       hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
-    });
-    const dtfName = new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' });
-    const dtfNameEn = new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' });
+    }));
+    const dtfName = lazy(() => new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' }));
+    const dtfNameEn = lazy(() => new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
 
     /** 公历日期 -> 距 1970-01-01 的天数（纯数字运算，不受 Date 范围限制；month 为 1~12） */
     function daysFromCivil(y, m, d) {
@@ -445,7 +453,7 @@
       let v = fieldsCache.get(t);
       if (v) return v;
       const map = {};
-      for (const p of Reflect.apply(formatToParts, dtfFields, [t])) map[p.type] = p.value;
+      for (const p of Reflect.apply(formatToParts, dtfFields(), [t])) map[p.type] = p.value;
       let year = Number(map.year);
       if (map.era === 'BC') year = 1 - year;
       const days = daysFromCivil(year, +map.month, +map.day);
@@ -521,10 +529,10 @@
       const jul = makeLocal(2024, 6, 1, 0, 0, 0, 0);
       const [oj, ol] = [offsetAt(jan), offsetAt(jul)];
       refNames = oj === ol
-        ? { std: pickZoneName(dtfName, jan), dst: null }
+        ? { std: pickZoneName(dtfName(), jan), dst: null }
         : (oj < ol
-          ? { std: pickZoneName(dtfName, jan), dst: pickZoneName(dtfName, jul) }
-          : { std: pickZoneName(dtfName, jul), dst: pickZoneName(dtfName, jan) });
+          ? { std: pickZoneName(dtfName(), jan), dst: pickZoneName(dtfName(), jul) }
+          : { std: pickZoneName(dtfName(), jul), dst: pickZoneName(dtfName(), jan) });
       return refNames;
     }
 
@@ -542,8 +550,8 @@
     function zoneName(t, f) {
       const ref = referenceNames();
       if (!isDaylight(t, f)) return ref.std;
-      if (t >= 0 && /Daylight|Summer/i.test(pickZoneName(dtfNameEn, t))) {
-        return pickZoneName(dtfName, t);
+      if (t >= 0 && /Daylight|Summer/i.test(pickZoneName(dtfNameEn(), t))) {
+        return pickZoneName(dtfName(), t);
       }
       return ref.dst || ref.std;
     }
@@ -620,10 +628,13 @@
         return Reflect.construct(RealDate, [], new.target);
       } else if (n === 1) {
         let tv;
-        try {
-          tv = Reflect.apply(getTime, year, []); // 传入的是 Date 对象：直接复制时间值
-        } catch (e) {
-          tv = undefined;
+        // 只有对象才可能是 Date；数字、字符串直接走下面，避免对每个 new Date(number) 都抛一次异常再捕获（慢约 30 倍）
+        if (typeof year === 'object' && year !== null) {
+          try {
+            tv = Reflect.apply(getTime, year, []); // 传入的是 Date 对象：直接复制时间值
+          } catch (e) {
+            tv = undefined;
+          }
         }
         if (tv !== undefined) {
           t = tv;
