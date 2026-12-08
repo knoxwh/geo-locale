@@ -999,7 +999,7 @@
   installStatusResponder(buildStatusLabel(policy, applied));
 
   // ======================================================================
-  // 七、状态应答（给 src/status.js 用，它把状态转给后台，设置工具栏图标的角标）
+  // 七、状态应答（给 src/status.js 用，它把状态转给后台，设置工具栏图标颜色）
   //
   // 本文件在页面主环境（world: MAIN）运行，补丁才能改到页面真正的 Date / Intl，但用不了 chrome.* API，
   // 所以由隔离环境的 src/status.js 来问。

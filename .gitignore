@@ -1,4 +1,6 @@
 .DS_Store
+# Chrome 加载未打包扩展时生成 / created by Chrome
+_metadata/
 
 # 本机生成 / generated locally: node scripts/gen-rules.mjs
 src/user-rules.js

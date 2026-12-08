@@ -27,8 +27,9 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   domain of each request, so a third-party request from a Chinese page keeps the browser's header,
   and a request to a Chinese domain from any page gets `zh-CN`. IP ranges, `DOMAIN-KEYWORD` and
   `DOMAIN-REGEX` rules can't be expressed there, so on those sites only the in-page language changes.
-- Toolbar badge, per tab: **US** (violet) = spoofed, **CN** (magenta) = DIRECT, **!** = should spoof but
-  the patch failed, nothing = not injected. Hover for host, matched rule and timezone.
+- Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = should
+  spoof but the patch failed, **grey** (the default) = not injected. No text badge, so the glyph stays
+  visible at 16px. Hover for host, matched rule and timezone.
   `src/status.js` (isolated world) asks the main-world script over a `CustomEvent` and forwards the
   answer to `src/background.js`.
 
