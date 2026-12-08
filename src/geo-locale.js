@@ -25,9 +25,9 @@
   // 这里取走后立刻删掉，不在页面上留下全局变量
   const CN_DB = typeof globalThis.CN_DOMAINS === 'object' ? globalThis.CN_DOMAINS : null;
   delete globalThis.CN_DOMAINS;
-  // src/user-rules.js（用户自己的规则，不进 git）同样先运行，挂在 globalThis.FAKE_TZ_USER_RULES
-  const USER_RULES = Array.isArray(globalThis.FAKE_TZ_USER_RULES) ? globalThis.FAKE_TZ_USER_RULES : [];
-  delete globalThis.FAKE_TZ_USER_RULES;
+  // src/user-rules.js（用户自己的规则，不进 git）同样先运行，挂在 globalThis.GEO_LOCALE_USER_RULES
+  const USER_RULES = Array.isArray(globalThis.GEO_LOCALE_USER_RULES) ? globalThis.GEO_LOCALE_USER_RULES : [];
+  delete globalThis.GEO_LOCALE_USER_RULES;
 
   // ======================================================================
   // 一、配置
@@ -129,10 +129,10 @@
     'DOMAIN-SUFFIX,mi.com,DIRECT', 'DOMAIN-SUFFIX,xiaomi.com,DIRECT',
     'DOMAIN-SUFFIX,huawei.com,DIRECT', 'DOMAIN-SUFFIX,hicloud.com,DIRECT',
 
-    '# ---- 兜底：其余一律伪装 ----',
     '# ---- 国内域名大表（src/cn-domains.js，来自 Loyalsoldier direct.txt）----',
     'GEOSITE,cn,DIRECT',
 
+    '# ---- 兜底：其余一律伪装 ----',
     'MATCH,SPOOF',
   ];
 
@@ -141,6 +141,7 @@
   // ======================================================================
 
   const NativeDTF = Intl.DateTimeFormat; // 补丁之前的原生构造函数，用来校验时区名
+  const validTzs = new Set([TARGET_TZ]);
 
   /** 解析策略：DIRECT / SPOOF / SPOOF:时区；非法返回 null */
   function parsePolicy(token) {
@@ -150,10 +151,11 @@
     if (!m) return null;
     const tz = m[1] ? m[1].trim() : TARGET_TZ;
     // 内置默认时区不用校验：第一次创建 Intl.DateTimeFormat 要加载 ICU 时区数据，实测每个页面白白多花约 7ms；
-    // 只有用户在规则里写了别的时区（SPOOF:xxx）才校验
-    if (tz !== TARGET_TZ) {
+    // 只有用户在规则里写了别的时区（SPOOF:xxx）才校验，并缓存避免重复构造
+    if (!validTzs.has(tz)) {
       try {
         new NativeDTF('en-US', { timeZone: tz });
+        validTzs.add(tz);
       } catch (e) {
         return null; // 时区名不存在
       }
@@ -260,11 +262,11 @@
     // 域名类规则只匹配域名，hostname 是 IP 时不匹配（与 Clash 一致）
     switch (type) {
       case 'DOMAIN': {
-        const v = value.toLowerCase();
+        const v = value.toLowerCase().replace(/\.+$/, '');
         return { source: src, type, policy, test: (host, ip) => !ip && host === v };
       }
       case 'DOMAIN-SUFFIX': {
-        const v = value.toLowerCase().replace(/^\.+/, '');
+        const v = value.toLowerCase().replace(/^\.+|\.+$/g, '');
         const dotV = '.' + v; // 提前拼好，匹配时不用每次新建字符串
         return { source: src, type, policy, test: (host, ip) => !ip && (host === v || host.endsWith(dotV)) };
       }
@@ -285,7 +287,8 @@
         // 查 src/cn-domains.js 的 CN_DB：按「倒数第二级标签首字符」分桶，单级后缀在 _tld；
         // 桶是「首尾和域名之间各一个空格」的字符串，用 includes(' 域名 ') 查（空格不会出现在主机名里）。
         // value 目前只支持 cn；表没加载成功时一律不命中
-        if (!CN_DB || value.toLowerCase() !== 'cn') return { source: src, type, policy, test: () => false };
+        if (value.toLowerCase() !== 'cn') throw new Error('GEOSITE 仅支持 cn');
+        if (!CN_DB) return { source: src, type, policy, test: () => false };
         return {
           source: src, type, policy,
           test: (host, ip) => {
@@ -313,12 +316,13 @@
   /** 编译规则数组；非法规则打印警告并跳过 */
   function parseRules(lines) {
     const compiled = [];
+    const shouldWarn = typeof window === 'undefined' || window.top === window;
     for (const raw of lines) {
       try {
         const r = parseRule(raw);
         if (r) compiled.push(r);
       } catch (e) {
-        console.warn('[Geo Locale] 忽略无效规则: ' + JSON.stringify(raw) + ' - ' + e.message);
+        if (shouldWarn) console.warn('[Geo Locale] 忽略无效规则: ' + JSON.stringify(raw) + ' - ' + e.message);
       }
     }
     return compiled;
@@ -387,6 +391,23 @@
       });
     }
 
+    /** 补齐伪造构造函数的静态属性、length、原型链、prototype 与 constructor */
+    function wrapConstructor(target, name, Native, Fake) {
+      for (const key of Reflect.ownKeys(Native)) {
+        if (key === 'length' || key === 'name' || key === 'prototype') continue;
+        Object.defineProperty(Fake, key, Object.getOwnPropertyDescriptor(Native, key));
+      }
+      if (Fake.length !== Native.length) {
+        Object.defineProperty(Fake, 'length', { value: Native.length });
+      }
+      Object.setPrototypeOf(Fake, Object.getPrototypeOf(Native));
+      Object.defineProperty(Fake, 'prototype', {
+        value: Native.prototype, writable: false, enumerable: false, configurable: false,
+      });
+      install(Native.prototype, 'constructor', disguise(Fake));
+      install(target, name, Fake);
+    }
+
     if (langs) patchLanguage(langs);
     if (!tz) { hookToString(); return; }
 
@@ -444,40 +465,98 @@
       return days * DAY_MS + v[3] * 3600000 + v[4] * 60000 + v[5] * 1000 + v[6];
     }
 
-    const fieldsCache = new Map();
+    const MAX_TIME = 8.64e15;
+    // 按 UTC 自然日缓存时区偏移：同日首尾偏移一致则整天走纯算术，免掉 formatToParts；
+    // 偏移不同（夏令时/历史规则跳变日）记为 null，回退到按秒缓存的 formatToParts。
+    const dayCache = new Map();
+    const secCache = new Map();
+    let lastSec = NaN;
+    let lastFields = null;
 
-    /**
-     * 时间戳 t 在目标时区的各字段。offsetMs 为东区为正（和 getTimezoneOffset 相反）。
-     * 结果按 t 缓存，一个日期连着读多个字段时只算一次。
-     */
-    function fieldsAt(t) {
-      let v = fieldsCache.get(t);
+    function rawFieldsAt(t) {
+      const sec = Math.floor(t / 1000);
+      let v = secCache.get(sec);
       if (v) return v;
-      const map = {};
+      const map = Object.create(null);
       for (const p of Reflect.apply(formatToParts, dtfFields(), [t])) map[p.type] = p.value;
       let year = Number(map.year);
       if (map.era === 'BC') year = 1 - year;
       const days = daysFromCivil(year, +map.month, +map.day);
-      const localSec = days * DAY_MS + (map.hour % 24) * 3600000 + map.minute * 60000 + map.second * 1000;
-      const secStart = Math.floor(t / 1000) * 1000;
+      const hour = map.hour % 24;
+      const localSec = days * DAY_MS + hour * 3600000 + map.minute * 60000 + map.second * 1000;
       v = {
         year,
         month: map.month - 1,
         day: +map.day,
-        hour: map.hour % 24,
+        hour,
         minute: +map.minute,
         second: +map.second,
-        ms: t - secStart,
-        offsetMs: localSec - secStart,
+        offsetMs: localSec - sec * 1000,
         dow: (((days + 4) % 7) + 7) % 7, // 1970-01-01 是星期四
       };
-      if (fieldsCache.size > 500) fieldsCache.clear();
-      fieldsCache.set(t, v);
+      if (secCache.size > 500) secCache.clear();
+      secCache.set(sec, v);
       return v;
     }
 
-    const MAX_TIME = 8.64e15;
-    const offsetAt = (t) => fieldsAt(Math.max(-MAX_TIME, Math.min(MAX_TIME, t))).offsetMs;
+    // 缓存整 UTC 日的固定偏移：首尾偏移相同视为全天无跳变（假设同一 UTC 日内不会跳变后再跳回原偏移）
+    function dayOffset(t) {
+      const dayKey = Math.floor(t / DAY_MS);
+      let o = dayCache.get(dayKey);
+      if (o !== undefined) return o;
+      const start = dayKey * DAY_MS;
+      const end = start + DAY_MS - 1000;
+      if (start < -MAX_TIME || end > MAX_TIME) return null;
+      const o1 = rawFieldsAt(start).offsetMs;
+      const o2 = rawFieldsAt(end).offsetMs;
+      o = o1 === o2 ? o1 : null;
+      if (dayCache.size > 500) dayCache.clear();
+      dayCache.set(dayKey, o);
+      return o;
+    }
+
+    /** 时间戳 t 在目标时区的各字段（不含 ms）。offsetMs 为东区为正（和 getTimezoneOffset 相反） */
+    function fieldsAt(t) {
+      const sec = Math.floor(t / 1000);
+      if (sec === lastSec) return lastFields;
+      const offsetMs = dayOffset(t);
+      let v;
+      if (offsetMs === null) {
+        v = rawFieldsAt(t);
+      } else {
+        const localSec = sec * 1000 + offsetMs;
+        const days = Math.floor(localSec / DAY_MS);
+        let rem = (localSec - days * DAY_MS) / 1000; // 0 ~ 86399
+        const second = rem % 60;
+        rem = (rem - second) / 60;
+        const minute = rem % 60;
+        const hour = (rem - minute) / 60;
+        // daysFromCivil 的逆变换（Howard Hinnant）
+        const z = days + 719468;
+        const era = Math.floor(z / 146097);
+        const doe = z - era * 146097;
+        const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+        const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+        const mp = Math.floor((5 * doy + 2) / 153);
+        const day = doy - Math.floor((153 * mp + 2) / 5) + 1;
+        const m = mp + (mp < 10 ? 3 : -9);
+        v = {
+          year: yoe + era * 400 + (m <= 2 ? 1 : 0),
+          month: m - 1,
+          day, hour, minute, second, offsetMs,
+          dow: (((days + 4) % 7) + 7) % 7,
+        };
+      }
+      lastSec = sec;
+      lastFields = v;
+      return v;
+    }
+
+    const offsetAt = (t) => {
+      const clamped = Math.max(-MAX_TIME, Math.min(MAX_TIME, t));
+      const o = dayOffset(clamped);
+      return o !== null ? o : rawFieldsAt(clamped).offsetMs;
+    };
 
     /**
      * 把「目标时区的墙上时间」（以 UTC 形式表示的数值 L）换算成真正的时间戳。
@@ -567,7 +646,10 @@
         ' ' + gmtString(f.offsetMs) + ' (' + zoneName(t, f) + ')';
     }
 
-    const fullString = (t) => dateString(fieldsAt(t)) + ' ' + timeString(fieldsAt(t), t);
+    const fullString = (t) => {
+      const f = fieldsAt(t);
+      return dateString(f) + ' ' + timeString(f, t);
+    };
 
     // ---------- 字符串解析：不带时区的按目标时区解释 ----------
 
@@ -584,9 +666,9 @@
     function parseString(str) {
       const t = Reflect.apply(realParse, RealDate, [str]); // 先让原生解析，判断是否合法
       if (t !== t) return t;
+      if (ISO_DATE_ONLY.test(str)) return t; // 纯日期（不含首尾空白）按 UTC 解析，ISO 标准规定，保持不动
       const s = str.trim();
       let asUtc;
-      if (ISO_DATE_ONLY.test(s)) return t; // 纯日期按 UTC 解析，ISO 标准规定，保持不动
       const m = ISO_DATE_TIME.exec(s);
       if (m) {
         if (m[1]) return t; // 带 Z 或 ±hh:mm
@@ -657,16 +739,7 @@
     };
 
     // 复制静态属性（now / UTC / parse），保持原型链与 prototype
-    for (const key of Reflect.ownKeys(RealDate)) {
-      if (key === 'length' || key === 'name' || key === 'prototype') continue;
-      Object.defineProperty(FakeDate, key, Object.getOwnPropertyDescriptor(RealDate, key));
-    }
-    Object.setPrototypeOf(FakeDate, Object.getPrototypeOf(RealDate));
-    Object.defineProperty(FakeDate, 'prototype', {
-      value: DateProto, writable: false, enumerable: false, configurable: false,
-    });
-    install(DateProto, 'constructor', disguise(FakeDate));
-    install(win, 'Date', FakeDate);
+    wrapConstructor(win, 'Date', RealDate, FakeDate);
 
     // ---------- Date.prototype 与 Date.parse ----------
 
@@ -675,7 +748,7 @@
       // ----- 读取 -----
       getTimezoneOffset() {
         const t = Reflect.apply(getTime, this, []);
-        return t !== t ? NaN : (0 - Math.trunc(fieldsAt(t).offsetMs / 60000));
+        return t !== t ? NaN : (0 - Math.trunc(offsetAt(t) / 60000));
       },
       getFullYear() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).year; },
       getYear() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).year - 1900; },
@@ -747,7 +820,7 @@
         base = [1970, 0, 1, 0, 0, 0, 0];
       } else {
         const f = fieldsAt(t);
-        base = [f.year, f.month, f.day, f.hour, f.minute, f.second, f.ms];
+        base = [f.year, f.month, f.day, f.hour, f.minute, f.second, t - Math.floor(t / 1000) * 1000];
       }
       for (let i = 0; i < nums.length; i++) base[first + i] = nums[i];
       return Reflect.apply(setTime, date, [localToUtc(makeLocal(...base))]);
@@ -778,13 +851,7 @@
     const FakeDTF = function DateTimeFormat() {
       return Reflect.construct(NativeDTF, [arguments[0], withTz(arguments[1])], new.target || FakeDTF);
     };
-    Object.setPrototypeOf(FakeDTF, Object.getPrototypeOf(NativeDTF));
-    Object.defineProperty(FakeDTF, 'supportedLocalesOf', Object.getOwnPropertyDescriptor(NativeDTF, 'supportedLocalesOf'));
-    Object.defineProperty(FakeDTF, 'prototype', {
-      value: NativeDTF.prototype, writable: false, enumerable: false, configurable: false,
-    });
-    install(NativeDTF.prototype, 'constructor', disguise(FakeDTF));
-    install(win.Intl, 'DateTimeFormat', FakeDTF);
+    wrapConstructor(win.Intl, 'DateTimeFormat', NativeDTF, FakeDTF);
 
     // ---------- Temporal（如果浏览器有） ----------
 
@@ -814,11 +881,17 @@
       const frozen = Object.freeze(langs.slice());
 
       const NavProto = (win.Navigator || win.WorkerNavigator || {}).prototype; // worker 里是 WorkerNavigator
-      const getters = { get language() { return lang; }, get languages() { return frozen; } };
-      for (const key of ['language', 'languages']) {
+      for (const [key, val] of [['language', lang], ['languages', frozen]]) {
         const old = NavProto && Object.getOwnPropertyDescriptor(NavProto, key);
         if (!old || !old.get) continue;
-        const get = disguise(Object.getOwnPropertyDescriptor(getters, key).get); // name 为 'get language'
+        const origGet = old.get;
+        const holder = {
+          get [key]() {
+            Reflect.apply(origGet, this, []); // 保留原生 receiver 校验（如 Navigator.prototype.language 抛 Illegal invocation）
+            return val;
+          },
+        };
+        const get = disguise(Object.getOwnPropertyDescriptor(holder, key).get); // name 为 'get language'
         Object.defineProperty(NavProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
       }
 
@@ -835,14 +908,7 @@
           if (args[0] === undefined) args[0] = lang;
           return Reflect.construct(Native, args, new.target || Fake);
         } }[name];
-        Object.defineProperty(Fake, 'length', { value: Native.length });
-        Object.setPrototypeOf(Fake, Object.getPrototypeOf(Native));
-        Object.defineProperty(Fake, 'supportedLocalesOf', Object.getOwnPropertyDescriptor(Native, 'supportedLocalesOf'));
-        Object.defineProperty(Fake, 'prototype', {
-          value: Native.prototype, writable: false, enumerable: false, configurable: false,
-        });
-        install(Native.prototype, 'constructor', disguise(Fake));
-        install(win.Intl, name, Fake);
+        wrapConstructor(win.Intl, name, Native, Fake);
       }
 
       // toLocale* / localeCompare：第 index 个参数 locales 没传时补上 lang
@@ -892,16 +958,20 @@
     function patchWindow(w) {
       try {
         if (!w) return;
-        patchRealm(w, tz, shared, langs); // 跨域 iframe 访问 w.Date 会抛 SecurityError，直接放弃
+        // 带真实主机名的同源 iframe 已由 manifest 的 all_frames: true 在 document_start 独立注入，避免重复补丁和重复挂 observer
+        if (w.location && w.location.hostname) return;
+        patchRealm(w, tz, shared, langs); // 跨域 iframe 访问 w.location / w.Date 会抛 SecurityError，直接放弃
         hookFrames(w, tz, shared, langs); // iframe 里面再嵌的 iframe 也处理
       } catch (e) { /* 跨域或已销毁，忽略 */ }
     }
 
     // 1) 读 contentWindow / contentDocument 时顺手打补丁
+    let origContentWindowGet = null;
     for (const key of ['contentWindow', 'contentDocument']) {
       const desc = Object.getOwnPropertyDescriptor(proto, key);
       if (!desc || !desc.get) continue;
       const origGet = desc.get;
+      if (key === 'contentWindow') origContentWindowGet = origGet;
       const holder = {
         get [key]() {
           const v = Reflect.apply(origGet, this, []);
@@ -912,14 +982,16 @@
       const newGet = Object.getOwnPropertyDescriptor(holder, key).get; // name 为 'get contentWindow'
       if (foreign) Object.setPrototypeOf(newGet, win.Function.prototype);
       shared.sources.set(newGet, 'function ' + newGet.name + '() { [native code] }');
-      Object.defineProperty(proto, key, { get: newGet, set: desc.set, enumerable: desc.enumerable, configurable: true });
+      Object.defineProperty(proto, key, { get: newGet, set: desc.set, enumerable: desc.enumerable, configurable: desc.configurable });
     }
 
     // 2) iframe 一插入文档就补丁（about:blank 的 iframe 此时已经有 window）
+    const getCW = (f) => (origContentWindowGet ? Reflect.apply(origContentWindowGet, f, []) : f.contentWindow);
     const scan = (node) => {
       if (!node || node.nodeType !== 1) return;
-      if (node.tagName === 'IFRAME') patchWindow(node.contentWindow);
-      if (node.querySelectorAll) for (const f of node.querySelectorAll('iframe')) patchWindow(f.contentWindow);
+      if (node.tagName === 'IFRAME') { patchWindow(getCW(node)); return; }
+      if (!node.firstElementChild || !node.getElementsByTagName) return;
+      for (const f of node.getElementsByTagName('iframe')) patchWindow(getCW(f));
     };
     try {
       const doc = win.document;
@@ -927,7 +999,7 @@
         for (const r of records) for (const n of r.addedNodes) scan(n);
       }).observe(doc, { childList: true, subtree: true });
       scan(doc.documentElement);
-    } catch (e) { /* 没有 document（比如 worker）就算了 */ }
+    } catch (e) { /* 文档不可用，跳过 */ }
   }
 
   /** 把补丁源码生成成可以放进 Worker 的脚本文本 */
@@ -936,7 +1008,7 @@
   }
 
   /** 包装 Worker 构造函数：同源脚本用 Blob 包一层，先跑补丁再加载原脚本 */
-  function hookWorkers(win, tz, shared, patchSource) {
+  function hookWorkers(win, shared, patchSource) {
     const RealWorker = win.Worker;
     if (typeof RealWorker !== 'function') return;
 
@@ -974,20 +1046,23 @@
   // 六、入口
   // ======================================================================
 
-  const COMPILED_RULES = parseRules(RULES);
   // 状态问答事件名（const 不会提升，必须放在入口调用 installStatusResponder 之前）
   const STATUS_REQ = 'v8m2qk7r.q';
   const STATUS_RES = 'v8m2qk7r.r';
 
   const nativeFnToString = Function.prototype.toString; // 补丁前先留着，用来取 patchRealm 的源码
 
-  // 测试钩子：测试脚本在 vm 里先放一个 __FAKE_TZ_TEST__ 对象，这里把内部函数交出去
-  if (typeof __FAKE_TZ_TEST__ === 'object' && __FAKE_TZ_TEST__) {
-    Object.assign(__FAKE_TZ_TEST__, {
+  // 测试钩子：测试脚本在 vm 里先放一个 __GEO_LOCALE_TEST__ 对象，这里把内部函数交出去
+  const isTest = typeof __GEO_LOCALE_TEST__ === 'object' && __GEO_LOCALE_TEST__;
+
+  const COMPILED_RULES = parseRules(RULES);
+  if (isTest) {
+    Object.assign(__GEO_LOCALE_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
+      buildStatusLabel, installStatusResponder,
       buildWorkerPatchSource: (tz, langs) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)),
     });
-    if (__FAKE_TZ_TEST__.noInstall) return;
+    if (__GEO_LOCALE_TEST__.noInstall) return;
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
@@ -1002,12 +1077,12 @@
       patchRealm(globalThis, tz, shared, langs);
       applied = true;
     } catch (e) {
-      console.warn('[Geo Locale] 补丁失败: ' + e.message);
+      console.warn('[Geo Locale] 补丁失败:', e);
     }
     if (applied && typeof window !== 'undefined' && window === globalThis) {
       if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs);
       if (PATCH_WORKERS) {
-        hookWorkers(window, tz, shared, buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)));
+        hookWorkers(window, shared, buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)));
       }
     }
   }
@@ -1031,6 +1106,9 @@
       if (applied) return '🇺🇸 ' + host + '已伪装 ' + policy.tz + rule;
       return '⚠️ ' + host + '未伪装（补丁失败' + (policy.rule ? '，' + policy.rule : '') + '）';
     }
+    if (policy.host && !applied) {
+      return '⚠️ ' + host + '直连（补丁失败' + (policy.rule ? '，' + policy.rule : '') + '）';
+    }
     return '🇨🇳 ' + host + '直连' + rule;
   }
 
@@ -1038,9 +1116,10 @@
     try {
       if (typeof window === 'undefined' || window !== globalThis) return;
       if (window.top !== window) return; // iframe 里不应答，图标只反映顶层页面
-      document.addEventListener(STATUS_REQ, () => {
-        document.dispatchEvent(new CustomEvent(STATUS_RES, { detail: label }));
-      });
+      const NativeCustomEvent = CustomEvent;
+      const send = () => document.dispatchEvent(new NativeCustomEvent(STATUS_RES, { detail: label, cancelable: true }));
+      // 先主动发一次：若 status.js 已先运行并 preventDefault()，不再挂监听器；否则只应答一次即摘除，避免事后探测
+      if (send()) document.addEventListener(STATUS_REQ, send, { once: true });
     } catch (e) { /* 状态显示失败不影响伪装 */ }
   }
 
@@ -1070,6 +1149,7 @@
   //    toString 里的时区全称取「该时区近年的标准/夏令时名称」，1970 年以前按现行规则外推夏令时，
   //    与 Chrome 在测试里逐字一致（NY、London、Lord_Howe、Kolkata、Sao_Paulo、Kathmandu），
   //    但个别时区在 1970 年以前的夏令时标记可能与 ICU 原生有出入。
-  // 5. 本脚本只改 JS 层看到的时区；系统时区、HTTP 头、TCP 指纹等不在它的管辖内。
+  // 5. 本脚本只改 JS 层看到的时区与语言（HTTP 请求头 Accept-Language 由扩展的 declarativeNetRequest
+  //    静态规则改写）；系统时区、其他 HTTP 头、TCP 指纹等不在管辖内。
 })();
 

@@ -5,20 +5,30 @@
 // 4. 对比 GEOSITE 查询和朴素实现；
 // 5. 检查 rules/zh-accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { buildRuleset, directDomains } from '../scripts/gen-rules.mjs';
+import { buildRuleset, collectRuleGroups } from '../scripts/gen-rules.mjs';
+
+// 固定在 en-US locale 下跑：避免中文系统下 tzGolden 期望值失败，也确保 DIRECT 语言补丁测试确实把 en-US 改成了 zh-CN
+if (Intl.DateTimeFormat().resolvedOptions().locale !== 'en-US' && !process.env.__GEO_LOCALE_REEXEC__) {
+  const r = spawnSync(process.execPath, process.argv.slice(1), {
+    stdio: 'inherit',
+    env: { ...process.env, LC_ALL: 'en_US.UTF-8', __GEO_LOCALE_REEXEC__: '1' },
+  });
+  process.exit(r.status ?? 1);
+}
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const read = (f) => readFileSync(root + f, 'utf8');
 
-const ctx = vm.createContext({ console, __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' }, Intl, BigInt });
+const ctx = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'x' }, Intl, BigInt });
 vm.runInContext(read('src/cn-domains.js'), ctx);
 const cnTable = JSON.parse(JSON.stringify(ctx.CN_DOMAINS)); // 主脚本会把全局的表删掉，先留一份给 GEOSITE 对比用
 vm.runInContext(read('src/user-rules.example.js'), ctx);
 vm.runInContext(read('src/geo-locale.js'), ctx);
-const T = ctx.__FAKE_TZ_TEST__;
+const T = ctx.__GEO_LOCALE_TEST__;
 
 const cases = [
   ['platform.caiyunapp.com', 'DIRECT', 'GEOSITE,cn,DIRECT'],
@@ -42,21 +52,38 @@ console.log('rules', T.COMPILED_RULES.length, T.COMPILED_RULES.filter(r => r.typ
 assert.equal(T.COMPILED_RULES.filter(r => r.type === 'GEOSITE').length, 1);
 
 assert.equal(typeof ctx.CN_DOMAINS, 'undefined', 'CN_DOMAINS 应已从全局删除');
-assert.equal(typeof ctx.FAKE_TZ_USER_RULES, 'undefined', 'FAKE_TZ_USER_RULES 应已从全局删除');
+assert.equal(typeof ctx.GEO_LOCALE_USER_RULES, 'undefined', 'GEO_LOCALE_USER_RULES 应已从全局删除');
+
+// 规则边界：末尾点与不支持的 GEOSITE 值
+assert.equal(T.parseRule('DOMAIN,example.com.,DIRECT').test('example.com', null), true);
+assert.equal(T.parseRule('DOMAIN-SUFFIX,.example.com.,DIRECT').test('a.example.com', null), true);
+assert.throws(() => T.parseRule('GEOSITE,us,SPOOF'), /GEOSITE 仅支持 cn/);
+
+// 状态文案：DIRECT / SPOOF 补丁失败都走 ⚠️，无主机名不算失败
+assert.equal(T.buildStatusLabel({ mode: 'SPOOF', tz: 'America/New_York', host: 'a.com', rule: 'MATCH,SPOOF' }, true).startsWith('🇺🇸'), true);
+assert.equal(T.buildStatusLabel({ mode: 'SPOOF', tz: 'America/New_York', host: 'a.com', rule: 'MATCH,SPOOF' }, false).startsWith('⚠️'), true);
+assert.equal(T.buildStatusLabel({ mode: 'DIRECT', host: 'baidu.com', rule: 'DOMAIN-SUFFIX,baidu.com,DIRECT' }, true).startsWith('🇨🇳'), true);
+assert.equal(T.buildStatusLabel({ mode: 'DIRECT', host: 'baidu.com', rule: 'DOMAIN-SUFFIX,baidu.com,DIRECT' }, false).startsWith('⚠️'), true);
+assert.equal(T.buildStatusLabel({ mode: 'DIRECT', host: '', rule: '无主机名' }, false).startsWith('🇨🇳'), true);
 
 // 语言补丁：vm 环境有自己的内置对象，补丁不会影响本进程
 function realm(tz, langs) {
-  const c = vm.createContext({ __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' } });
-  vm.runInContext(`globalThis.Navigator = class Navigator { get language() { return 'en-US'; } get languages() { return ['en-US', 'en']; } };
+  const c = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'x' } });
+  vm.runInContext(`globalThis.Navigator = class Navigator {
+      get language() { if (!(this instanceof Navigator)) throw new TypeError('Illegal invocation'); return 'en-US'; }
+      get languages() { if (!(this instanceof Navigator)) throw new TypeError('Illegal invocation'); return ['en-US', 'en']; }
+    };
     var navigator = new Navigator();`, c);
   vm.runInContext(read('src/geo-locale.js'), c);
-  vm.runInContext(`__FAKE_TZ_TEST__.patchRealm(globalThis, ${JSON.stringify(tz)}, undefined, ${JSON.stringify(langs)})`, c);
+  vm.runInContext(`__GEO_LOCALE_TEST__.patchRealm(globalThis, ${JSON.stringify(tz)}, undefined, ${JSON.stringify(langs)})`, c);
   return (expr) => vm.runInContext(expr, c);
 }
 const zh = realm(null, ['zh-CN', 'zh']);
 assert.equal(zh('navigator.language'), 'zh-CN');
 assert.equal(zh('navigator.languages.join()'), 'zh-CN,zh');
 assert.equal(zh('Object.isFrozen(navigator.languages) && navigator.languages === navigator.languages'), true);
+assert.equal(zh('try { Navigator.prototype.language; "no error" } catch (e) { e instanceof TypeError }'), true);
+assert.equal(zh('try { Navigator.prototype.languages; "no error" } catch (e) { e instanceof TypeError }'), true);
 assert.equal(zh('new Intl.DateTimeFormat().resolvedOptions().locale'), 'zh-CN');
 assert.equal(zh('Intl.NumberFormat().resolvedOptions().locale'), 'zh-CN'); // 不带 new 也行
 assert.equal(zh('new Intl.Collator().resolvedOptions().locale'), 'zh-CN');
@@ -86,6 +113,13 @@ const tzGolden = {
     ["new Date(2024,10,3,1,30).toISOString()", "2024-11-03T05:30:00.000Z"],
     ["new Date(\"2024-03-01T10:00:00\").toISOString()", "2024-03-01T15:00:00.000Z"],
     ["new Date(\"2024-03-01\").toISOString()", "2024-03-01T00:00:00.000Z"],
+    ["new Date(\"  2024-03-01  \").toISOString()", "2024-03-01T05:00:00.000Z"],
+    ["new Date(2024,2,10,1,59,59).toISOString()", "2024-03-10T06:59:59.000Z"],
+    ["new Date(2024,2,10,3,0,0).toISOString()", "2024-03-10T07:00:00.000Z"],
+    ["new Date(2024,10,3,1,30).getTimezoneOffset()", "240"],
+    ["new Date(2024,10,3,2,0).getTimezoneOffset()", "300"],
+    ["new Date(8.64e15).toString()", "Fri Sep 12 275760 20:00:00 GMT-0400 (Eastern Daylight Time)"],
+    ["new Date(-8.64e15).toString()", "Mon Apr 19 -271821 19:03:58 GMT-0456 (Eastern Daylight Time)"],
     ["new Date(new Date(1.7e12)).getTime()", "1700000000000"],
     ["new Date({valueOf(){return 1.7e12}}).getTime()", "1700000000000"],
     ["new Date(\"1.7e12\").getTime()", "NaN"],
@@ -122,8 +156,149 @@ console.log('时区补丁检查通过');
   console.log('GEOSITE 查询与朴素实现一致（' + hosts.length + ' 个主机名）');
 }
 
+// hookFrames：补 about:blank iframe，跳过已有 hostname 的同源 iframe（避免和 all_frames 双重补丁）
+{
+  const makeWin = (hostname) => {
+    const c = vm.createContext({ console, location: { hostname } });
+    return vm.runInContext('globalThis', c);
+  };
+  const topCtx = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' } });
+  vm.runInContext(read('src/geo-locale.js'), topCtx);
+  const topWin = vm.runInContext('globalThis', topCtx);
+  const blankWin = makeWin('');
+  const subWin = makeWin('example.com');
+  let curWin = blankWin;
+  topWin.HTMLIFrameElement = class HTMLIFrameElement { get contentWindow() { return curWin; } };
+  const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
+  topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, null);
+  const iframe = new topWin.HTMLIFrameElement();
+  const origBlankDate = blankWin.Date;
+  const origSubDate = subWin.Date;
+  assert.equal(iframe.contentWindow, blankWin);
+  assert.notEqual(blankWin.Date, origBlankDate, 'about:blank iframe 应被补丁');
+  curWin = subWin;
+  assert.equal(iframe.contentWindow, subWin);
+  assert.equal(subWin.Date, origSubDate, '已有 hostname 的 iframe 不应被父页二次补丁');
+  console.log('hookFrames 检查通过');
+}
+
+// 状态应答：单次应答即摘除监听，不可被页面脚本事后探测
+{
+  const listeners = new Map();
+  const dispatched = [];
+  const doc = {
+    addEventListener(type, fn, opts) { (listeners.get(type) || listeners.set(type, []).get(type)).push({ fn, once: !!(opts && opts.once) }); },
+    dispatchEvent(ev) {
+      dispatched.push(ev);
+      const list = (listeners.get(ev.type) || []).slice();
+      for (const item of list) {
+        if (item.once) listeners.set(ev.type, (listeners.get(ev.type) || []).filter(x => x !== item));
+        item.fn(ev);
+      }
+      return !ev.defaultPrevented;
+    },
+  };
+  const c = vm.createContext({
+    console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' },
+    document: doc,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; this.cancelable = !!init.cancelable; this.defaultPrevented = false; }
+      preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+    },
+  });
+  vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis;', c);
+  vm.runInContext(read('src/geo-locale.js'), c);
+  c.__GEO_LOCALE_TEST__.installStatusResponder('🇺🇸 ok');
+  assert.equal(dispatched.length, 1); // 主动发一次
+  doc.dispatchEvent(new c.CustomEvent('v8m2qk7r.q'));
+  assert.equal(dispatched.length, 3); // req + res
+  doc.dispatchEvent(new c.CustomEvent('v8m2qk7r.q'));
+  assert.equal(dispatched.length, 4); // 只有 req，不再有 res
+  console.log('状态单次应答检查通过');
+}
+
+// gen-rules：按规则顺序分段生成 DNR 规则；精确 DOMAIN 的 SPOOF 不连带排除子域；无掩码单 IPv4 支持
+{
+  const hostIn = (host, list = []) => list.some(d => host === d || host.endsWith('.' + d));
+  const dnrMatches = (rules, host) => rules.some(({ condition: c }) =>
+    hostIn(host, c.requestDomains) && !hostIn(host, c.excludedRequestDomains));
+
+  // 1. 前置 SPOOF 覆盖内置规则/GEOSITE，精确 DOMAIN 的 SPOOF 不误伤子域，单 IP 支持
+  const rs1 = buildRuleset(collectRuleGroups(null, [
+    'DOMAIN-SUFFIX,zhihu.com,SPOOF',
+    'DOMAIN-SUFFIX,foo.cn,SPOOF',
+    'DOMAIN,baidu.com,SPOOF',
+    'DOMAIN-SUFFIX,claude.ai,SPOOF',
+    'IP-CIDR,2.0.0.1,DIRECT',
+  ]));
+  assert.equal(dnrMatches(rs1, 'zhihu.com'), false);
+  assert.equal(dnrMatches(rs1, 'www.zhihu.com'), false);
+  assert.equal(dnrMatches(rs1, 'foo.cn'), false);
+  assert.equal(dnrMatches(rs1, 'sub.foo.cn'), false);
+  assert.equal(dnrMatches(rs1, 'gov.cn'), true);
+  assert.equal(dnrMatches(rs1, 'www.baidu.com'), true, '精确 DOMAIN 的 SPOOF 不应排除子域');
+  assert.equal(dnrMatches(rs1, '2.0.0.1'), true);
+  assert.equal(rs1.some(r => (r.condition.excludedRequestDomains || []).includes('claude.ai')), false);
+
+  // 2. 顺序：先 DIRECT 子域、后 SPOOF 父域 → 子域保留直连，父域其余子域被排除
+  const rs2 = buildRuleset(collectRuleGroups(null, [
+    'DOMAIN-SUFFIX,a.foo.cn,DIRECT',
+    'DOMAIN-SUFFIX,foo.cn,SPOOF',
+  ]));
+  assert.equal(rs2.length, 2);
+  assert.equal(rs2[0].priority > rs2[1].priority, true);
+  assert.equal(dnrMatches(rs2, 'a.foo.cn'), true);
+  assert.equal(dnrMatches(rs2, 'x.a.foo.cn'), true);
+  assert.equal(dnrMatches(rs2, 'b.foo.cn'), false);
+  assert.equal(dnrMatches(rs2, 'foo.cn'), false);
+  assert.equal(dnrMatches(rs2, 'gov.cn'), true);
+
+  // 3. 顺序：先 DIRECT 父域、后 SPOOF 子域（死规则）→ 子域仍直连
+  const rs3 = buildRuleset(collectRuleGroups(null, [
+    'DOMAIN-SUFFIX,foo.cn,DIRECT',
+    'DOMAIN-SUFFIX,a.foo.cn,SPOOF',
+  ]));
+  assert.equal(dnrMatches(rs3, 'a.foo.cn'), true);
+
+  // 4. 顺序：先 SPOOF 父域、后 DIRECT 子域（死规则）→ 子域不被直连
+  const rs4 = buildRuleset(collectRuleGroups(null, [
+    'DOMAIN-SUFFIX,foo.cn,SPOOF',
+    'DOMAIN-SUFFIX,a.foo.cn,DIRECT',
+  ]));
+  assert.equal(dnrMatches(rs4, 'a.foo.cn'), false);
+  assert.equal('excludedRequestDomains' in buildRuleset([{ requestDomains: ['a.com'] }])[0].condition, false);
+  console.log('gen-rules 顺序分段与覆盖检查通过');
+}
+
+// background.js：仅忽略标签页已关闭错误，其余错误打印 warn
+{
+  let listener;
+  const warns = [];
+  let nextErr = null;
+  const bgCtx = vm.createContext({
+    console: { warn: (...a) => warns.push(a) },
+    chrome: {
+      runtime: { onMessage: { addListener: (fn) => { listener = fn; } } },
+      action: {
+        setIcon: () => Promise.reject(nextErr),
+        setTitle: () => Promise.resolve(),
+      },
+    },
+  });
+  vm.runInContext(read('src/background.js'), bgCtx);
+  nextErr = new Error('No tab with id: 42.');
+  listener('🇺🇸 ok', { tab: { id: 42 }, frameId: 0 });
+  await Promise.resolve();
+  assert.equal(warns.length, 0, '已关闭标签页错误不应告警');
+  nextErr = new Error('Failed to load icon');
+  listener('🇺🇸 ok', { tab: { id: 43 }, frameId: 0 });
+  await Promise.resolve();
+  assert.equal(warns.length, 1, '其他 setIcon 错误应打印 warn');
+  console.log('background.js 错误过滤检查通过');
+}
+
 if (existsSync(root + 'rules/zh-accept-language.json')) {
-  assert.deepEqual(JSON.parse(read('rules/zh-accept-language.json')), buildRuleset(directDomains()),
+  assert.deepEqual(JSON.parse(read('rules/zh-accept-language.json')), buildRuleset(collectRuleGroups()),
     'rules/zh-accept-language.json 过期，运行 node scripts/gen-rules.mjs');
   console.log('rules/zh-accept-language.json 与规则一致');
 } else {

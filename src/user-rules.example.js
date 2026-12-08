@@ -5,7 +5,7 @@
 // 写法与 src/geo-locale.js 里的 RULES 一样（Clash 风格：'类型,值,策略'），排在内置规则前面，先命中先生效。
 // Same syntax as RULES in src/geo-locale.js (Clash style: 'TYPE,value,POLICY'); checked before the built-in rules.
 // 改完运行 / After editing run:  node scripts/gen-rules.mjs  然后在 chrome://extensions 刷新扩展 / then reload the extension.
-globalThis.FAKE_TZ_USER_RULES = [
+globalThis.GEO_LOCALE_USER_RULES = [
   // 公司内网域名 / 网段，一律 DIRECT（不伪装）/ Company intranet domains and ranges: DIRECT (not spoofed)
   'DOMAIN-SUFFIX,corp-example.com,DIRECT',
   'DOMAIN,wiki.corp-example.com,DIRECT',

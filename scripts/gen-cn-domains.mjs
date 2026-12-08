@@ -22,6 +22,7 @@ for (const line of text.split(/\r?\n/)) {
   let d = m[1].toLowerCase().replace(/^\+\./, '').replace(/^\./, '').replace(/\.$/, '');
   if (DOMAIN_RE.test(d)) set.add(d);
 }
+if (set.size === 0) throw new Error(`未从 ${SRC} 解析出任何有效域名，中止写入`);
 
 // 桶键：倒数第二级标签的首字符；单级（如 cn）放 _tld
 const bucketKey = d => {
