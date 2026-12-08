@@ -7,7 +7,7 @@
   <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
   <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
   <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#gloss)"/>
-  <g transform="translate(50 48) scale(0.78) translate(-64 -64)">
+  <g transform="">
   <g fill="none" stroke="#FFFFFF" stroke-opacity="1.0" stroke-linecap="round">
     <circle cx="64" cy="64" r="36" stroke-width="7"/>
     <ellipse cx="64" cy="64" rx="15" ry="36" stroke-width="5" stroke-opacity="0.75"/>
@@ -16,8 +16,5 @@
   </g>
   <circle cx="64" cy="64" r="5.5" fill="#FFFFFF" fill-opacity="1.0"/>
   </g>
-  <defs><clipPath id="fc"><rect x="56" y="72" width="56" height="38" rx="6"/></clipPath><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.45"/><stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient><linearGradient id="fs" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.18"/><stop offset="1" stop-color="#000000" stop-opacity="0.16"/></linearGradient></defs>
-  <rect x="55" y="73.5" width="58" height="40" rx="7.5" fill="#000000" fill-opacity="0.28"/>
-  <rect x="54.4" y="70.4" width="59.2" height="41.2" rx="7.6" fill="#FFFFFF"/>
-  <g clip-path="url(#fc)"><rect x="56" y="72.00" width="56" height="5.73" fill="#D8232A"/><rect x="56" y="77.43" width="56" height="5.73" fill="#FFFFFF"/><rect x="56" y="82.86" width="56" height="5.73" fill="#D8232A"/><rect x="56" y="88.29" width="56" height="5.73" fill="#FFFFFF"/><rect x="56" y="93.71" width="56" height="5.73" fill="#D8232A"/><rect x="56" y="99.14" width="56" height="5.73" fill="#FFFFFF"/><rect x="56" y="104.57" width="56" height="5.73" fill="#D8232A"/><rect x="56" y="72" width="26" height="21.71" fill="#2B3F9E"/><circle cx="61.0" cy="77.0" r="1.5" fill="#FFFFFF"/><circle cx="69.0" cy="77.0" r="1.5" fill="#FFFFFF"/><circle cx="77.0" cy="77.0" r="1.5" fill="#FFFFFF"/><circle cx="61.0" cy="84.2" r="1.5" fill="#FFFFFF"/><circle cx="69.0" cy="84.2" r="1.5" fill="#FFFFFF"/><circle cx="77.0" cy="84.2" r="1.5" fill="#FFFFFF"/><rect x="56" y="72" width="56" height="38" fill="url(#fs)"/><rect x="56" y="72" width="56" height="38" fill="url(#fg)"/></g>
+  
 </svg>
