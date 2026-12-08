@@ -3,8 +3,8 @@
 // 鼠标悬停的提示文字是完整状态，例如「🇺🇸 www.bing.com：已伪装 America/New_York（MATCH,SPOOF）」。
 // 页面跳转时浏览器会自动清掉该标签页的图标和提示，回到默认灰色。
 const iconFor = (state) => ({
-  16: `icons/states/${state}16.png`,
-  32: `icons/states/${state}32.png`,
+  16: `/icons/states/${state}16.png`,
+  32: `/icons/states/${state}32.png`,
 });
 
 chrome.runtime.onMessage.addListener((label, sender) => {
