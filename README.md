@@ -1,9 +1,9 @@
-# fake-timezone
+# geo-locale
 
 **English** · [简体中文](README.zh-CN.md)
 
 Chrome (MV3) extension that switches timezone and language by region, using Clash-style rules
-(`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/fake-timezone.js`:
+(`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/geo-locale.js`:
 
 - **SPOOF** (everything else): pages see the timezone `America/New_York`; language is left to the browser.
 - **DIRECT** (Chinese and intranet sites): timezone is left alone; pages see `zh-CN` as their language
@@ -14,7 +14,7 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
 
 ## How it works
 
-- `src/fake-timezone.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
+- `src/geo-locale.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
   frames, so it patches the page's real `Date` / `Intl` / `navigator`. Same-origin iframes are patched
   too; workers are off by default (`PATCH_WORKERS`). Known limits are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
@@ -44,7 +44,7 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
 ## Changing rules
 
 Put your own rules in `src/user-rules.js` (template: `src/user-rules.example.js`); the built-in ones are
-`RULES` in `src/fake-timezone.js`. Then:
+`RULES` in `src/geo-locale.js`. Then:
 
 ```sh
 node scripts/gen-rules.mjs   # regenerate rules/zh-accept-language.json

@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Fake Timezone",
+  "name": "Geo Locale",
   "version": "1.0.0",
   "description": "按地区切换时区和语言：国外站点伪装成 America/New_York 时区，国内和内网站点用中文",
   "permissions": [
@@ -13,7 +13,7 @@
     "service_worker": "src/background.js"
   },
   "action": {
-    "default_title": "Fake Timezone"
+    "default_title": "Geo Locale"
   },
   "declarative_net_request": {
     "rule_resources": [
@@ -32,7 +32,7 @@
       "js": [
         "src/cn-domains.js",
         "src/user-rules.js",
-        "src/fake-timezone.js"
+        "src/geo-locale.js"
       ],
       "run_at": "document_start",
       "all_frames": true,

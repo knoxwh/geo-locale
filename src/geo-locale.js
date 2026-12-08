@@ -308,7 +308,7 @@
         const r = parseRule(raw);
         if (r) compiled.push(r);
       } catch (e) {
-        console.warn('[Fake Timezone] 忽略无效规则: ' + JSON.stringify(raw) + ' - ' + e.message);
+        console.warn('[Geo Locale] 忽略无效规则: ' + JSON.stringify(raw) + ' - ' + e.message);
       }
     }
     return compiled;
@@ -986,7 +986,7 @@
       patchRealm(globalThis, tz, shared, langs);
       applied = true;
     } catch (e) {
-      console.warn('[Fake Timezone] 补丁失败: ' + e.message);
+      console.warn('[Geo Locale] 补丁失败: ' + e.message);
     }
     if (applied && typeof window !== 'undefined' && window === globalThis) {
       if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs);

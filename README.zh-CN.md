@@ -1,8 +1,8 @@
-# fake-timezone
+# geo-locale
 
 [English](README.md) · **简体中文**
 
-Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/fake-timezone.js` 里的 Clash 风格规则
+Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/geo-locale.js` 里的 Clash 风格规则
 （`DOMAIN-SUFFIX`、`IP-CIDR`、`GEOSITE,cn`……`MATCH`）：
 
 - **SPOOF**（其余站点）：网页读到的时区是 `America/New_York`；语言保持浏览器自己的。
@@ -13,7 +13,7 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/fake-tim
 
 ## 原理
 
-- `src/fake-timezone.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有 frame 里运行，
+- `src/geo-locale.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有 frame 里运行，
   改的是页面真正的 `Date` / `Intl` / `navigator`。同源 iframe 也会补丁；Worker 默认不处理（`PATCH_WORKERS`）。
   已知限制见文件末尾。
 - `src/cn-domains.js` 是打包进扩展的国内域名表（Loyalsoldier `direct.txt`，约 11 万条），供 `GEOSITE,cn` 使用。
@@ -35,7 +35,7 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/fake-tim
 
 ## 修改规则
 
-自己的规则写在 `src/user-rules.js`（模板 `src/user-rules.example.js`），内置规则是 `src/fake-timezone.js` 里的 `RULES`。改完运行：
+自己的规则写在 `src/user-rules.js`（模板 `src/user-rules.example.js`），内置规则是 `src/geo-locale.js` 里的 `RULES`。改完运行：
 
 ```sh
 node scripts/gen-rules.mjs   # 重新生成 rules/zh-accept-language.json

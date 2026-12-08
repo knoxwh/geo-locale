@@ -1,4 +1,4 @@
-// 隔离环境（ISOLATED world）里的状态转发：向 src/fake-timezone.js 要本页状态，交给后台设置角标。
+// 隔离环境（ISOLATED world）里的状态转发：向 src/geo-locale.js 要本页状态，交给后台设置角标。
 // 两边通过 document 上的 CustomEvent 一问一答，detail 是字符串，可以跨隔离环境传递；不留 DOM 属性或全局变量。
 (function () {
   'use strict';

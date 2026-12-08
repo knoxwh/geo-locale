@@ -2,7 +2,7 @@
 // 用法：node scripts/gen-rules.mjs
 // 1. src/user-rules.js 不存在时，从 src/user-rules.example.js 复制一份；
 // 2. 生成 rules/zh-accept-language.json（declarativeNetRequest 静态规则，不进 git）：
-//    请求的域名命中「国内域名表 + src/user-rules.js 和 src/fake-timezone.js 里手写的 DIRECT 规则」时，
+//    请求的域名命中「国内域名表 + src/user-rules.js 和 src/geo-locale.js 里手写的 DIRECT 规则」时，
 //    把 Accept-Language 改成 zh-CN。requestDomains 同时匹配子域，所以 DOMAIN-SUFFIX 直接放进去；
 //    DOMAIN 也会连带子域。网段、DOMAIN-KEYWORD、DOMAIN-REGEX 写不进 requestDomains，不改请求头。
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -21,7 +21,7 @@ export function directDomains(userRulesFile = 'src/user-rules.js') {
   vm.runInContext(readFileSync(root + 'src/cn-domains.js', 'utf8'), ctx);
   const cn = ctx.CN_DOMAINS;
   vm.runInContext(readFileSync(root + userRulesFile, 'utf8'), ctx);
-  vm.runInContext(readFileSync(root + 'src/fake-timezone.js', 'utf8'), ctx);
+  vm.runInContext(readFileSync(root + 'src/geo-locale.js', 'utf8'), ctx);
 
   const out = new Set();
   for (const r of T.COMPILED_RULES) {

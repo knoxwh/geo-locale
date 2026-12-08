@@ -15,7 +15,7 @@ const read = (f) => readFileSync(root + f, 'utf8');
 const ctx = vm.createContext({ console, __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' }, Intl, BigInt });
 vm.runInContext(read('src/cn-domains.js'), ctx);
 vm.runInContext(read('src/user-rules.example.js'), ctx);
-vm.runInContext(read('src/fake-timezone.js'), ctx);
+vm.runInContext(read('src/geo-locale.js'), ctx);
 const T = ctx.__FAKE_TZ_TEST__;
 
 const cases = [
@@ -47,7 +47,7 @@ function realm(tz, langs) {
   const c = vm.createContext({ __FAKE_TZ_TEST__: { noInstall: true }, location: { hostname: 'x' } });
   vm.runInContext(`globalThis.Navigator = class Navigator { get language() { return 'en-US'; } get languages() { return ['en-US', 'en']; } };
     var navigator = new Navigator();`, c);
-  vm.runInContext(read('src/fake-timezone.js'), c);
+  vm.runInContext(read('src/geo-locale.js'), c);
   vm.runInContext(`__FAKE_TZ_TEST__.patchRealm(globalThis, ${JSON.stringify(tz)}, undefined, ${JSON.stringify(langs)})`, c);
   return (expr) => vm.runInContext(expr, c);
 }
