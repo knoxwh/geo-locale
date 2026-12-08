@@ -1,8 +1,9 @@
 /*
  * ========================= 使用说明 =========================
  * 1. 是否伪装由页面 location.hostname 在运行时按 RULES 判断。
- *    改 Accept-Language 的 rules/zh-accept-language.json 由 scripts/gen-rules.mjs 从 DIRECT 规则和国内域名表生成，
- *    改了 RULES 要重新运行它（node test/test.mjs 会检查两者是否一致）。
+ *    HTTP 请求头 Accept-Language 在页面脚本之外，由 declarativeNetRequest 静态规则 rules/zh-accept-language.json 改：
+ *    scripts/gen-rules.mjs 从 DIRECT 规则和国内域名表生成它，改了 RULES 要重新运行（node test/test.mjs 会检查两者是否一致）。
+ *    它只能按请求域名匹配，所以 IP-CIDR、DOMAIN-KEYWORD、DOMAIN-REGEX 命中的站点只改页面里的语言，请求头不变。
  *    - DIRECT：时区不动，页面看到的就是系统真实时区；语言改成 DIRECT_LANGUAGES。
  *    - SPOOF ：伪装成 TARGET_TZ；也可写 SPOOF:Europe/London 指定别的时区。
  * 2. RULES 写法与 Clash 一致：'类型,值,策略'，从上往下，先命中先生效。
@@ -241,7 +242,7 @@
     if (!line || line.startsWith('#')) return null;
 
     const body = line.replace(/,\s*no-resolve\s*$/i, '');
-    const src = body.replace(/\s*,\s*/g, ','); // 规范化后的规则原文，给状态菜单显示用
+    const src = body.replace(/\s*,\s*/g, ','); // 规范化后的规则原文，给工具栏图标的提示文字用
     const first = body.indexOf(',');
     const last = body.lastIndexOf(',');
     if (first < 0) throw new Error('缺少逗号');
@@ -1022,7 +1023,7 @@
   // 不留任何 DOM 属性或全局变量。只在顶层窗口应答。
   // ======================================================================
 
-  /** 生成菜单里显示的文字 */
+  /** 生成工具栏图标悬停提示的文字（以国旗开头，src/background.js 靠它选图标颜色） */
   function buildStatusLabel(policy, applied) {
     const host = policy.host ? policy.host + '：' : '';
     const rule = policy.rule ? '（' + policy.rule + '）' : '';
@@ -1036,7 +1037,7 @@
   function installStatusResponder(label) {
     try {
       if (typeof window === 'undefined' || window !== globalThis) return;
-      if (window.top !== window) return; // iframe 里不应答，菜单只看顶层页面
+      if (window.top !== window) return; // iframe 里不应答，图标只反映顶层页面
       document.addEventListener(STATUS_REQ, () => {
         document.dispatchEvent(new CustomEvent(STATUS_RES, { detail: label }));
       });

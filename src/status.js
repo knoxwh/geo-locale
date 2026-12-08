@@ -1,4 +1,5 @@
 // 隔离环境（ISOLATED world）里的状态转发：向 src/geo-locale.js 要本页状态，交给后台设置图标颜色。
+// 主脚本在 MAIN world（要改页面真正的 Date / Intl），那里用不了 chrome.*；本脚本能用 chrome.*，但看不到页面的全局变量，所以靠 DOM 事件传话。
 // 两边通过 document 上的 CustomEvent 一问一答，detail 是字符串，可以跨隔离环境传递；不留 DOM 属性或全局变量。
 (function () {
   'use strict';
