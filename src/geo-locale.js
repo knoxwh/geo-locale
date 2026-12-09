@@ -48,11 +48,11 @@
   const PATCH_IFRAMES = true;
 
   /**
-   * 给 Worker 补丁（用 Blob 包一层再启动）。默认关闭，原因见文件末尾「已知限制」：
-   * 包装后 worker 里的 self.location 会变成 blob: 地址，且可能被站点 CSP 的 worker-src 拦截，
-   * 少数站点会因此出问题。需要时改成 true。
+   * 给 SPOOF 站点上的同源（及 blob:）专用 Worker 补丁（用 Blob 包一层再启动），默认开启以保证 Worker 与页面的时区和语言一致。
+   * 后台通过 webRequest 预检响应头 CSP / Trusted Types（并结合页面 <meta> CSP），受限时自动回退原生且不触发拦截报错；
+   * 其余副作用见文件末尾「已知限制」，可改成 false 关闭。
    */
-  const PATCH_WORKERS = false;
+  const PATCH_WORKERS = true;
 
   // ======================================================================
   // 二、规则表（Clash 风格）
@@ -957,7 +957,7 @@
   // ======================================================================
 
   /** 给同源 iframe 补丁：getter 钩子 + MutationObserver，尽力而为 */
-  function hookFrames(win, tz, shared, langs) {
+  function hookFrames(win, tz, shared, langs, getWorkerSource, blobState) {
     const proto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
     if (!proto || shared.hooked.has(proto)) return;
     shared.hooked.add(proto);
@@ -969,7 +969,8 @@
         // 带真实主机名的同源 iframe 已由 manifest 的 all_frames: true 在 document_start 独立注入，避免重复补丁和重复挂 observer
         if (w.location && w.location.hostname) return;
         patchRealm(w, tz, shared, langs); // 跨域 iframe 访问 w.location / w.Date 会抛 SecurityError，直接放弃
-        hookFrames(w, tz, shared, langs); // iframe 里面再嵌的 iframe 也处理
+        if (getWorkerSource) hookWorkers(w, shared, getWorkerSource, blobState);
+        hookFrames(w, tz, shared, langs, getWorkerSource, blobState); // iframe 里面再嵌的 iframe 也处理
       } catch (e) { /* 跨域或已销毁，忽略 */ }
     }
 
@@ -1015,26 +1016,199 @@
     return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', undefined, ' + JSON.stringify(langs) + ');\n';
   }
 
-  /** 包装 Worker 构造函数：同源脚本用 Blob 包一层，先跑补丁再加载原脚本 */
-  function hookWorkers(win, shared, patchSource) {
+  // Worker 包装能力位掩码（与 src/background.js 保持一致）：
+  // 1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；4 = 允许内部加载 blob: 脚本
+  const CAP_BLOB_CONCAT = 1;
+  const CAP_SAME_ORIGIN = 2;
+  const CAP_BLOB_IMPORT = 4;
+  const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT;
+  const CSP_REQ = 'v8m2qk7r.cq';
+  const CSP_PING = 'v8m2qk7r.cp';
+  const CSP_RES = 'v8m2qk7r.cr';
+
+  /** 检查 <meta http-equiv="Content-Security-Policy"> 允许的 Worker 包装能力位掩码 0..7 */
+  function metaCspCaps(doc) {
+    let caps = CAP_ALL;
+    try {
+      const metas = doc && doc.querySelectorAll && doc.querySelectorAll('meta[http-equiv="content-security-policy" i]');
+      if (!metas || !metas.length) return caps;
+      for (const meta of metas) {
+        const content = (meta.getAttribute && meta.getAttribute('content')) || '';
+        for (const policy of content.split(',')) {
+          const dirs = Object.create(null);
+          for (const raw of policy.split(';')) {
+            const t = raw.trim();
+            if (!t) continue;
+            const sp = t.search(/\s/);
+            const name = (sp === -1 ? t : t.slice(0, sp)).toLowerCase();
+            if (!(name in dirs)) dirs[name] = sp === -1 ? '' : t.slice(sp + 1);
+          }
+          if ('require-trusted-types-for' in dirs) return 0;
+          const workerEff = dirs['worker-src'] ?? dirs['child-src'] ?? dirs['script-src'] ?? dirs['default-src'];
+          if (workerEff !== undefined && !/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) return 0;
+          const scriptEff = dirs['script-src-elem'] ?? dirs['script-src'] ?? dirs['default-src'];
+          if (scriptEff !== undefined) {
+            if (!/(?:^|\s)(?:'self'|'strict-dynamic'|\*)(?:\s|$)/i.test(scriptEff)) caps &= ~CAP_SAME_ORIGIN;
+            if (!/(?:^|\s)(?:blob:|'strict-dynamic')(?:\s|$)/i.test(scriptEff)) caps &= ~CAP_BLOB_IMPORT;
+          }
+        }
+      }
+    } catch (e) { return 0; }
+    return caps;
+  }
+
+  /** 通过 status.js 向后台查询 webRequest 预检好的 Worker CSP 能力，不主动触发任何页面 CSP / Trusted Types 报错 */
+  function requestWorkerCsp(win) {
+    // 收到后台响应前（或 SW 缓存未经过 webRequest）只保留不依赖 script-src 的 classic blob 直接拼接
+    const state = { caps: CAP_BLOB_CONCAT, doc: win.document || null };
+    try {
+      const doc = win.document;
+      const NativeCustomEvent = win.CustomEvent;
+      if (!doc || typeof doc.addEventListener !== 'function' || typeof doc.dispatchEvent !== 'function' || typeof NativeCustomEvent !== 'function') {
+        return state;
+      }
+      doc.addEventListener(CSP_RES, (e) => {
+        if (e && typeof e.detail === 'string' && /^[0-7]$/.test(e.detail)) state.caps = Number(e.detail);
+      }, { once: true });
+      // 先主动问一次：若 status.js 已先运行会 preventDefault() 并去查后台；否则等 status.js 发 CSP_PING 再回一声
+      if (doc.dispatchEvent(new NativeCustomEvent(CSP_REQ, { cancelable: true }))) {
+        doc.addEventListener(CSP_PING, (e) => {
+          if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        }, { once: true });
+      }
+    } catch (e) { /* 查询失败时保持安全默认 */ }
+    return state;
+  }
+
+  /** 包装 Worker 构造函数：按 CSP 能力将同源与 blob: 脚本用 Blob 包一层，先跑补丁再加载原脚本 */
+  function hookWorkers(win, shared, getPatchSource, blobState) {
     const RealWorker = win.Worker;
-    if (typeof RealWorker !== 'function') return;
+    const URLCtor = win.URL;
+    if (typeof RealWorker !== 'function' || !URLCtor || shared.hooked.has(RealWorker)) return blobState || null;
+    shared.hooked.add(RealWorker);
+
+    const origCreate = URLCtor.createObjectURL;
+    const origRevoke = URLCtor.revokeObjectURL;
+    const origSetTimeout = win.setTimeout;
+    if (typeof origCreate !== 'function' || typeof origRevoke !== 'function') return blobState || null;
+    const foreign = win.Function.prototype !== Function.prototype;
+    const BlobCtor = win.Blob;
+
+    // about:blank / srcdoc iframe 的 location.origin 是 'null'，win.origin 才是真实源
+    const getOrigin = () => (win.origin && win.origin !== 'null') ? win.origin : (win.location && win.location.origin);
+    // 向后台获取 webRequest 预检的 CSP 能力；about:blank / srcdoc iframe 复用父级状态；不透明源无需查询
+    const initOrigin = getOrigin();
+    const state = blobState || (initOrigin && initOrigin !== 'null'
+      ? requestWorkerCsp(win)
+      : { caps: CAP_BLOB_CONCAT, doc: win.document || null });
+
+    // 记录页面创建的 JS Blob（上限 64 条，revoke 时同步删），classic blob: Worker 可直接拼接 [patch, origBlob]
+    // 避开 worker-src blob: + script-src 'self' 时 importScripts(blob:) 被 script-src 拦住的问题
+    const trackedBlobs = new Map();
+    const createDesc = Object.getOwnPropertyDescriptor(URLCtor, 'createObjectURL');
+    if (createDesc && (createDesc.writable || createDesc.configurable)) {
+      const holder = {
+        createObjectURL(obj) {
+          const url = Reflect.apply(origCreate, this, arguments);
+          if (typeof url === 'string' && BlobCtor && obj instanceof BlobCtor && (!obj.type || /javascript|ecmascript/i.test(obj.type))) {
+            if (trackedBlobs.size >= 64) trackedBlobs.delete(trackedBlobs.keys().next().value);
+            trackedBlobs.set(url, obj);
+          }
+          return url;
+        },
+      };
+      const fakeCreate = holder.createObjectURL;
+      if (foreign) Object.setPrototypeOf(fakeCreate, win.Function.prototype);
+      shared.sources.set(fakeCreate, 'function createObjectURL() { [native code] }');
+      Object.defineProperty(URLCtor, 'createObjectURL', {
+        value: fakeCreate,
+        writable: createDesc.writable, enumerable: createDesc.enumerable, configurable: createDesc.configurable,
+      });
+    }
+
+    // 对走 import()/importScripts() 的 blobUrl 延迟撤销，避免页面立刻 revokeObjectURL 导致异步加载失败
+    const deferredRevokes = new Map();
+    const revokeDesc = Object.getOwnPropertyDescriptor(URLCtor, 'revokeObjectURL');
+    if (revokeDesc && (revokeDesc.writable || revokeDesc.configurable)) {
+      const holder = {
+        revokeObjectURL(url) {
+          if (arguments.length > 0) {
+            const key = `${url}`;
+            trackedBlobs.delete(key);
+            if (deferredRevokes.has(key)) {
+              deferredRevokes.set(key, true);
+              return;
+            }
+          }
+          return Reflect.apply(origRevoke, this, arguments);
+        },
+      };
+      const fakeRevoke = holder.revokeObjectURL;
+      if (foreign) Object.setPrototypeOf(fakeRevoke, win.Function.prototype);
+      shared.sources.set(fakeRevoke, 'function revokeObjectURL() { [native code] }');
+      Object.defineProperty(URLCtor, 'revokeObjectURL', {
+        value: fakeRevoke,
+        writable: revokeDesc.writable, enumerable: revokeDesc.enumerable, configurable: revokeDesc.configurable,
+      });
+    }
 
     const FakeWorker = function Worker(scriptURL) {
       if (!new.target) return Reflect.apply(RealWorker, this, arguments); // 让原生去报 "requires 'new'"
+      if (arguments.length === 0) return Reflect.construct(RealWorker, arguments, new.target); // 让原生去报 "1 argument required"
+      // 页面传了 TrustedScriptURL 或注册了 default policy 说明启用了 Trusted Types，直接走原生避免拦截报错
+      const tt = win.trustedTypes;
+      if (tt && ((typeof tt.isScriptURL === 'function' && tt.isScriptURL(scriptURL)) || tt.defaultPolicy)) {
+        return Reflect.construct(RealWorker, arguments, new.target);
+      }
       const options = arguments[1];
+      let blobUrl = null;
       try {
-        const abs = new win.URL(`${scriptURL}`, win.document.baseURI);
-        if (abs.origin === win.location.origin || abs.protocol === 'blob:') {
-          const isModule = options && options.type === 'module';
-          const body = patchSource + (isModule
-            ? 'await import(' + JSON.stringify(abs.href) + ');\n'
-            : 'importScripts(' + JSON.stringify(abs.href) + ');\n');
-          const blobUrl = win.URL.createObjectURL(new win.Blob([body], { type: 'text/javascript' }));
-          win.setTimeout(() => win.URL.revokeObjectURL(blobUrl), 30000);
-          return Reflect.construct(RealWorker, [blobUrl, options], new.target);
+        const abs = new URLCtor(`${scriptURL}`, win.document.baseURI);
+        const isBlob = abs.protocol === 'blob:';
+        const isModule = !!(options && options.type === 'module');
+        const origBlob = isBlob && !isModule ? trackedBlobs.get(abs.href) : null;
+        const winOrigin = getOrigin();
+        const isSameOrigin = !isBlob && !!winOrigin && winOrigin !== 'null' && abs.origin === winOrigin;
+        let caps = state.caps;
+        if (caps) caps &= metaCspCaps(win.document);
+        if (caps && state.doc && state.doc !== win.document) caps &= metaCspCaps(state.doc);
+        const canWrap = origBlob
+          ? (caps & CAP_BLOB_CONCAT) !== 0
+          : isBlob
+            ? (caps & (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)) === (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)
+            : isSameOrigin && (caps & (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN)) === (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN);
+        if (canWrap) {
+          const patchSource = typeof getPatchSource === 'function' ? getPatchSource() : getPatchSource;
+          let parts;
+          if (origBlob) {
+            parts = [patchSource, origBlob];
+          } else {
+            // module worker 用 await import() 会异步挂起，先暂存期间到达的 message 事件，加载完再重放
+            const loader = isModule
+              ? 'const __q=[],__c=e=>{e.stopImmediatePropagation();__q.push(e);};self.addEventListener("message",__c);'
+                + 'try{await import(' + JSON.stringify(abs.href) + ');}finally{self.removeEventListener("message",__c);'
+                + 'for(const e of __q)self.dispatchEvent(new MessageEvent("message",{data:e.data,origin:e.origin,lastEventId:e.lastEventId,source:e.source,ports:[...e.ports]}));}\n'
+              : 'importScripts(' + JSON.stringify(abs.href) + ');\n';
+            parts = [patchSource + loader];
+          }
+          blobUrl = origCreate.call(URLCtor, new BlobCtor(parts, { type: 'text/javascript' }));
+          const w = Reflect.construct(RealWorker, [blobUrl, options], new.target);
+          if (typeof origSetTimeout === 'function') {
+            if (isBlob && !origBlob && !deferredRevokes.has(abs.href)) {
+              deferredRevokes.set(abs.href, false);
+              origSetTimeout.call(win, () => {
+                const shouldRevoke = deferredRevokes.get(abs.href);
+                deferredRevokes.delete(abs.href);
+                if (shouldRevoke) origRevoke.call(URLCtor, abs.href);
+              }, 30000);
+            }
+            origSetTimeout.call(win, () => origRevoke.call(URLCtor, blobUrl), 30000);
+          }
+          return w;
         }
-      } catch (e) { /* 包装失败（如 Trusted Types）就用原始参数 */ }
+      } catch (e) {
+        if (blobUrl) try { origRevoke.call(URLCtor, blobUrl); } catch (_) { /* 忽略 */ }
+      }
       return Reflect.construct(RealWorker, arguments, new.target);
     };
     Object.setPrototypeOf(FakeWorker, Object.getPrototypeOf(RealWorker));
@@ -1048,6 +1222,7 @@
     Object.defineProperty(win, 'Worker', {
       value: FakeWorker, writable: true, enumerable: false, configurable: true,
     });
+    return state;
   }
 
   // ======================================================================
@@ -1067,7 +1242,7 @@
   if (isTest) {
     Object.assign(__GEO_LOCALE_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
-      buildStatusLabel, installStatusResponder,
+      metaCspCaps, buildStatusLabel, installStatusResponder,
       buildWorkerPatchSource: (tz, langs) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)),
     });
     if (__GEO_LOCALE_TEST__.noInstall) return;
@@ -1088,10 +1263,14 @@
       console.warn('[Geo Locale] 补丁失败:', e);
     }
     if (applied && typeof window !== 'undefined' && window === globalThis) {
-      if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs);
-      if (PATCH_WORKERS) {
-        hookWorkers(window, shared, buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)));
-      }
+      // 仅在 SPOOF（改了时区）站点启用 Worker 补丁；国内/内网 DIRECT 站点不包装，避免无谓拦截与相对路径风险
+      // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
+      let workerSource = null;
+      const getWorkerSource = PATCH_WORKERS && tz
+        ? () => workerSource || (workerSource = buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)))
+        : null;
+      const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
+      if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs, getWorkerSource, blobState);
     }
   }
   // 无论哪种情况，都回答状态脚本的询问（见下）
@@ -1135,12 +1314,15 @@
   // 已知限制
   // ======================================================================
   // 1. Worker / SharedWorker / ServiceWorker：
-  //    它们是独立的 JS 环境，页面里的补丁管不到，worker 里读到的仍是系统真实时区。
-  //    PATCH_WORKERS = true 时会把 new Worker(url) 包一层 Blob（先跑补丁再 importScripts / import 原脚本），
-  //    只支持同源（或 blob:）的专用 Worker；副作用：worker 内的 self.location 变成 blob: 地址，
-  //    站点 CSP 不允许 blob: worker 时 worker 会启动失败，所以默认关闭。
+  //    PATCH_WORKERS = true（默认）时，在 SPOOF 站点会把同源及 blob: 的专用 Worker 用 Blob 包一层
+  //    （先跑补丁再加载原脚本），使 Worker 里的时区与语言和页面一致；国内/内网 DIRECT 站点不包装。
+  //    后台通过 webRequest 只读预检响应头里的 CSP / Trusted Types，页面内同步校验 <meta> CSP，
+  //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；离线 Service Worker 缓存等未经过 webRequest
+  //    的页面会保守跳过同源 Worker 包装。
+  //    副作用：被包装后 worker 内的 self.location 会变成 blob: 地址，classic blob: Worker 开头的 "use strict"
+  //    会失效，classic 同源 Worker 里依赖相对路径 importScripts 的站点可能失败（可在顶部设为 false 关闭）。
   //    SharedWorker 和 ServiceWorker（脚本由浏览器按注册地址加载）不处理；
-  //    Worker 里再创建的 Worker 也不处理。
+  //    Worker 里再创建的嵌套 Worker 也不处理。
   // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame
   //    里按它自己的域名再跑一次本脚本（manifest 里 all_frames: true，默认会跑）。
   //    动态创建的 about:blank / srcdoc iframe 靠 MutationObserver 与 contentWindow getter 尽力补，

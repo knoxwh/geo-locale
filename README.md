@@ -18,8 +18,9 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
 ## How it works
 
 - `src/geo-locale.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
-  frames, so it patches the page's real `Date` / `Intl` / `navigator`. Same-origin iframes are patched
-  too; workers are off by default (`PATCH_WORKERS`). Known limits are listed at the end of the file.
+  frames, so it patches the page's real `Date` / `Intl` / `navigator`. Same-origin iframes and
+  SPOOF sites' same-origin / `blob:` dedicated workers (`PATCH_WORKERS`) are patched too. Known limits
+  are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
   by `GEOSITE,cn`. It loads right before the main script; the script takes it and deletes the global.
 - Your own rules (company intranet etc.) live in `src/user-rules.js`, which is git-ignored and checked
@@ -34,13 +35,20 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   `DOMAIN-KEYWORD` and `DOMAIN-REGEX` rules can't be expressed in the ruleset: on those sites the in-page
   language is `zh-CN`, and the header is the browser's for IPs and single-label hosts, `en-US` for ordinary domains.
 - Limits: page scripts can't change browser-native widgets (the display format of `<input type="date">`)
-  or the browser UI language; they follow the browser / OS. Workers are not patched by default
-  (`PATCH_WORKERS`), so they still see the browser's language and timezone.
+  or the browser UI language; they follow the browser / OS. On SPOOF sites, dedicated workers are wrapped
+  in a `blob:` script so they see the same timezone and language as the page; `src/background.js` reads
+  enforced response CSP / Trusted Types headers via the `webRequest` permission (combined with in-page
+  `<meta>` CSP) so restricted sites fall back to native without triggering extra extension errors
+  (if a page's own worker call would already be blocked by CSP, the error is still attributed to the
+  extension wrapper; `Content-Security-Policy-Report-Only` headers are not analyzed and may still emit
+  reports; classic workers that rely on relative `importScripts` paths may still fail; set
+  `PATCH_WORKERS = false` to disable). `SharedWorker`, `ServiceWorker`, and nested workers are not patched.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays
   visible at 16px. Hover for host, matched rule and timezone.
-  `src/status.js` (isolated world) asks the main-world script over a `CustomEvent` and forwards the
-  answer to `src/background.js`.
+  `src/status.js` (isolated world, all frames) bridges `src/geo-locale.js` and `src/background.js` over
+  `CustomEvent`: it forwards top-frame status for the toolbar icon and relays `webRequest`-derived CSP
+  verdicts to SPOOF frames.
 
 ## Install
 

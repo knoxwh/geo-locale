@@ -217,19 +217,297 @@ console.log('时区补丁检查通过');
   const topWin = vm.runInContext('globalThis', topCtx);
   const blankWin = makeWin('');
   const subWin = makeWin('example.com');
+  let blankProbeCount = 0;
+  blankWin.origin = 'https://example.com';
+  blankWin.location.origin = 'null';
+  blankWin.document = { baseURI: 'https://example.com/' };
+  blankWin.Blob = class Blob { constructor(parts, opts) { this.text = parts.join(''); this.type = opts?.type; } };
+  blankWin.URL = Object.assign(class extends URL {}, { createObjectURL: () => 'blob:https://example.com/x', revokeObjectURL() {} });
+  blankWin.Worker = class Worker { constructor(u) { blankProbeCount++; this.url = u; } };
   let curWin = blankWin;
   topWin.HTMLIFrameElement = class HTMLIFrameElement { get contentWindow() { return curWin; } };
   const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
-  topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, null);
+  const origBlankWorker = blankWin.Worker;
+  const parentMetas = [];
+  const parentBlobState = { caps: 7, doc: { querySelectorAll: () => parentMetas.map(c => ({ getAttribute: () => c })) } };
+  topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, null, () => '/*P*/\n', parentBlobState);
   const iframe = new topWin.HTMLIFrameElement();
   const origBlankDate = blankWin.Date;
   const origSubDate = subWin.Date;
   assert.equal(iframe.contentWindow, blankWin);
   assert.notEqual(blankWin.Date, origBlankDate, 'about:blank iframe 应被补丁');
+  assert.notEqual(blankWin.Worker, origBlankWorker, 'about:blank iframe 应同步挂上 hookWorkers');
+  assert.equal(blankProbeCount, 0, 'about:blank iframe 复用父级 CSP 状态，不应构造额外 Worker');
+  const bw = new blankWin.Worker('/w.js');
+  assert.equal(bw.url, 'blob:https://example.com/x', 'about:blank 下应通过 win.origin 识别同源 Worker');
+  parentMetas.push("worker-src 'self'");
+  const bw2 = new blankWin.Worker('/w2.js');
+  assert.equal(bw2.url, '/w2.js', '父文档存在严 <meta> CSP 时，about:blank iframe 应回退原生');
   curWin = subWin;
   assert.equal(iframe.contentWindow, subWin);
   assert.equal(subWin.Date, origSubDate, '已有 hostname 的 iframe 不应被父页二次补丁');
   console.log('hookFrames 检查通过');
+}
+
+// hookWorkers：CSP 位掩码（含 0/1/3/5/7）、TrustedScriptURL 直通、metaCspCaps、classic blob 直接拼接、延迟 revoke、module 缓冲与 DIRECT 跳过
+{
+  const c = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' } });
+  vm.runInContext(read('src/geo-locale.js'), c);
+  const T = c.__GEO_LOCALE_TEST__;
+
+  const makeHarness = ({ metas = [], origin = 'https://example.com' } = {}) => {
+    const created = [], revoked = [], timers = [], constructed = [], docEvents = [];
+    const listeners = new Map();
+    let failWrap = false;
+    class MockBlob {
+      constructor(parts, opts) {
+        this.text = parts.map(p => (p instanceof MockBlob ? p.text : String(p))).join('');
+        this.type = opts?.type || '';
+      }
+    }
+    class MockURL extends URL {
+      static createObjectURL(b) { const u = `blob:https://example.com/wrap-${created.length}`; created.push({ u, text: b.text }); return u; }
+      static revokeObjectURL(u) { revoked.push(u); }
+    }
+    class MockWorker {
+      constructor(url, opts) {
+        if (arguments.length === 0) throw new TypeError('1 argument required');
+        if (failWrap && String(url).includes('/wrap-')) throw new TypeError('TrustedScriptURL required');
+        constructed.push({ url, opts });
+      }
+    }
+    class MockCustomEvent {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; this.cancelable = !!init.cancelable; this.defaultPrevented = false; }
+      preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+    }
+    const doc = {
+      baseURI: 'https://example.com/app/',
+      querySelectorAll: () => metas.map(content => ({ getAttribute: () => content })),
+      addEventListener(type, fn, opts) { (listeners.get(type) || listeners.set(type, []).get(type)).push({ fn, once: !!(opts && opts.once) }); },
+      dispatchEvent(ev) {
+        docEvents.push(ev);
+        const list = (listeners.get(ev.type) || []).slice();
+        for (const item of list) {
+          if (item.once) listeners.set(ev.type, (listeners.get(ev.type) || []).filter(x => x !== item));
+          item.fn(ev);
+        }
+        return !ev.defaultPrevented;
+      },
+    };
+    const wCtx = vm.createContext({
+      console, URL: MockURL, Blob: MockBlob, Worker: MockWorker, CustomEvent: MockCustomEvent,
+      origin, location: { origin }, document: doc,
+      trustedTypes: { isScriptURL: (v) => !!(v && v.__tt), defaultPolicy: null },
+      setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    });
+    const win = vm.runInContext('globalThis', wCtx);
+    const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
+    T.patchRealm(win, 'America/New_York', shared, ['en-US', 'en']);
+    return {
+      win, doc, shared, created, revoked, timers, constructed, docEvents, metas, listeners,
+      sendCsp: (caps) => doc.dispatchEvent(new MockCustomEvent('v8m2qk7r.cr', { detail: typeof caps === 'number' ? String(caps) : caps })),
+      setFailWrap: (v) => { failWrap = v; },
+    };
+  };
+
+  // 1) 未收到后台 CSP 前安全关闭同源、允许 blob；收到 caps=7 后同源/blob/module 均正常；TrustedScriptURL 直接放行
+  {
+    const h = makeHarness();
+    let patchBuilds = 0;
+    const state = T.hookWorkers(h.win, h.shared, () => { patchBuilds++; return '/*PATCH*/\n'; });
+    assert.equal(patchBuilds, 0, '安装 hookWorkers 时不应提前生成补丁源码');
+    assert.equal(h.constructed.length, 0, '不应启动任何探测 Worker');
+    assert.equal(state.caps, 1, '收到后台响应前默认只放行 classic blob 直接拼接（1）');
+    assert.equal(h.docEvents.some(e => e.type === 'v8m2qk7r.cq'), true, '应向 status.js 发起 CSP 查询');
+    assert.equal(h.win.Function.prototype.toString.call(h.win.Worker), 'function Worker() { [native code] }');
+    assert.equal(h.win.Function.prototype.toString.call(h.win.URL.createObjectURL), 'function createObjectURL() { [native code] }');
+    assert.equal(h.win.Function.prototype.toString.call(h.win.URL.revokeObjectURL), 'function revokeObjectURL() { [native code] }');
+
+    // 无参数构造应原样抛原生 TypeError，不能被当成 'undefined' 包装
+    assert.throws(() => new h.win.Worker(), /1 argument required/);
+
+    // TrustedScriptURL 或存在 defaultPolicy 时直接交原生，避免触发 Trusted Types 拦截
+    const ttUrl = { __tt: true, toString: () => 'blob:https://example.com/tt' };
+    new h.win.Worker(ttUrl);
+    assert.equal(h.constructed.at(-1).url, ttUrl);
+    h.win.trustedTypes.defaultPolicy = {};
+    const dpBlob = h.win.URL.createObjectURL(new h.win.Blob(['dp'], { type: 'text/javascript' }));
+    new h.win.Worker(dpBlob);
+    assert.equal(h.constructed.at(-1).url, dpBlob);
+    h.win.trustedTypes.defaultPolicy = null;
+    assert.equal(patchBuilds, 0);
+
+    // 收到后台响应前：同源、module blob 与未追踪 blob 均安全回退原生，仅 classic blob 直接拼接
+    new h.win.Worker('./early.js');
+    assert.equal(h.constructed.at(-1).url, './early.js');
+    const earlyModBlob = h.win.URL.createObjectURL(new h.win.Blob(['export {}'], { type: 'text/javascript' }));
+    new h.win.Worker(earlyModBlob, { type: 'module' });
+    assert.equal(h.constructed.at(-1).url, earlyModBlob);
+    new h.win.Worker('blob:https://example.com/early-untracked');
+    assert.equal(h.constructed.at(-1).url, 'blob:https://example.com/early-untracked');
+    const earlyBlob = h.win.URL.createObjectURL(new h.win.Blob(['early'], { type: 'text/javascript' }));
+    new h.win.Worker(earlyBlob);
+    assert.equal(h.created.at(-1).text, '/*PATCH*/\nearly');
+    h.win.URL.revokeObjectURL(earlyBlob);
+    h.revoked.length = 0;
+    h.timers.length = 0;
+
+    // 后台回传 caps=7（全允许）
+    h.sendCsp(7);
+    assert.equal(state.caps, 7);
+
+    // 跨域 Worker 直接放行
+    const buildsBeforeCross = patchBuilds;
+    new h.win.Worker('https://other.test/w.js');
+    assert.equal(patchBuilds, buildsBeforeCross);
+    assert.equal(h.constructed.at(-1).url, 'https://other.test/w.js');
+
+    // 同源 classic Worker：包装 importScripts
+    new h.win.Worker('./w.js');
+    assert.equal(h.created.at(-1).text, '/*PATCH*/\nimportScripts("https://example.com/app/w.js");\n');
+
+    // 页面自己创建的 classic blob: Worker 直接拼接原 Blob（不走 importScripts(blob:)，立刻 revoke 不必延迟）
+    const origBlobUrl = h.win.URL.createObjectURL(new h.win.Blob(['postMessage(1);'], { type: 'text/javascript' }));
+    new h.win.Worker(origBlobUrl);
+    assert.equal(h.created.at(-1).text, '/*PATCH*/\npostMessage(1);');
+    h.win.URL.revokeObjectURL(origBlobUrl);
+    assert.equal(h.revoked.includes(origBlobUrl), true, '直接拼接后原 blobUrl 应立即释放');
+    h.revoked.length = 0;
+    h.timers.length = 0;
+
+    // module blob: Worker 和未命中缓存的 blob: Worker 仍延迟 revoke，无关 blob 立刻撤销
+    const modBlobUrl = h.win.URL.createObjectURL(new h.win.Blob(['export {}'], { type: 'text/javascript' }));
+    new h.win.Worker(modBlobUrl, { type: 'module' });
+    assert.equal(h.created.at(-1).text.includes(`await import(${JSON.stringify(modBlobUrl)})`), true);
+    h.win.URL.revokeObjectURL(modBlobUrl);
+    h.win.URL.revokeObjectURL(modBlobUrl);
+    new h.win.Worker('blob:https://example.com/untracked');
+    h.win.URL.revokeObjectURL('blob:https://example.com/unrelated');
+    assert.deepEqual(h.revoked, ['blob:https://example.com/unrelated']);
+    for (const fn of h.timers.splice(0)) fn();
+    assert.equal(h.revoked.filter(u => u === modBlobUrl).length, 1, '延迟后应恰好撤销一次');
+    assert.equal(h.revoked.includes('blob:https://example.com/untracked'), false, '页面未主动 revoke 的 blob 不应被误撤');
+
+    // 收到后台响应后页面插入严 <meta> CSP，同源 Worker 应回退原生
+    h.metas.push("worker-src 'self'");
+    new h.win.Worker('/after-meta.js');
+    assert.equal(h.constructed.at(-1).url, '/after-meta.js');
+    h.metas.length = 0;
+
+    // module 同源 Worker 生成 await import + 消息暂存重放
+    new h.win.Worker('/m.js', { type: 'module' });
+    const modBody = h.created.at(-1).text;
+    assert.equal(modBody.includes('await import("https://example.com/m.js")'), true);
+    assert.equal(modBody.includes('stopImmediatePropagation'), true);
+
+    // Trusted Types 等导致包装构造抛错时，立刻清理临时 blobUrl 并回退原始参数
+    h.setFailWrap(true);
+    const beforeRevoked = h.revoked.length;
+    new h.win.Worker('/trusted.js');
+    assert.equal(h.constructed.at(-1).url, '/trusted.js');
+    assert.equal(h.revoked.length, beforeRevoked + 1, '包装失败时应立刻释放临时 blobUrl');
+  }
+
+  // 2) 位掩码矩阵：0（Google/Figma/Docs）、1（LinkedIn）、3（worker-src blob + script-src 'self'）、不透明源
+  {
+    const h = makeHarness();
+    let builds = 0;
+    const state = T.hookWorkers(h.win, h.shared, () => { builds++; return '/*P*/\n'; });
+    h.sendCsp(0);
+    assert.equal(state.caps, 0);
+    new h.win.Worker('/same-origin.js');
+    assert.equal(h.constructed.at(-1).url, '/same-origin.js');
+    const u = h.win.URL.createObjectURL(new h.win.Blob(['1'], { type: 'text/javascript' }));
+    new h.win.Worker(u);
+    assert.equal(h.constructed.at(-1).url, u);
+    assert.equal(builds, 0, 'caps=0 时完全回退原生且不序列化补丁');
+  }
+  {
+    const h = makeHarness();
+    let builds = 0;
+    const state = T.hookWorkers(h.win, h.shared, () => { builds++; return '/*P*/\n'; });
+    h.sendCsp(1); // LinkedIn：仅 classic blob 直接拼接
+    assert.equal(state.caps, 1);
+    new h.win.Worker('/same-origin.js');
+    assert.equal(h.constructed.at(-1).url, '/same-origin.js');
+    const modBlob = h.win.URL.createObjectURL(new h.win.Blob(['export {}'], { type: 'text/javascript' }));
+    new h.win.Worker(modBlob, { type: 'module' });
+    assert.equal(h.constructed.at(-1).url, modBlob);
+    assert.equal(builds, 0);
+    const classicBlob = h.win.URL.createObjectURL(new h.win.Blob(['ok()'], { type: 'text/javascript' }));
+    new h.win.Worker(classicBlob);
+    assert.equal(builds, 1);
+    assert.equal(h.created.at(-1).text, '/*P*/\nok()');
+  }
+  {
+    const h = makeHarness();
+    const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
+    h.sendCsp(3); // worker-src blob + script-src 'self'：同源与 classic blob 包装，module blob 回退
+    assert.equal(state.caps, 3);
+    new h.win.Worker('/same.js');
+    assert.equal(h.created.at(-1).text, '/*P*/\nimportScripts("https://example.com/same.js");\n');
+    const modBlob = h.win.URL.createObjectURL(new h.win.Blob(['export {}'], { type: 'text/javascript' }));
+    new h.win.Worker(modBlob, { type: 'module' });
+    assert.equal(h.constructed.at(-1).url, modBlob);
+  }
+  {
+    const h = makeHarness();
+    const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
+    h.sendCsp(''); // 后台返回 null（SW 缓存等）：保持安全默认 1，且一次性监听被清理
+    assert.equal(state.caps, 1, '空 CSP_RES 不应误转成 0');
+    assert.equal((h.listeners.get('v8m2qk7r.cr') || []).length, 0, '收到空 CSP_RES 后应清理一次性监听');
+  }
+  {
+    const h = makeHarness({ origin: 'null' });
+    const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
+    assert.equal(state.caps, 1);
+    assert.equal(h.docEvents.length, 0, '不透明源不应发起 CSP 查询');
+  }
+
+  // 3) metaCspCaps 判定（含逗号分隔多策略）
+  const docWith = (...contents) => ({ querySelectorAll: () => contents.map(c => ({ getAttribute: () => c })) });
+  assert.equal(T.metaCspCaps(docWith()), 7);
+  assert.equal(T.metaCspCaps(docWith('upgrade-insecure-requests')), 7);
+  assert.equal(T.metaCspCaps(docWith("default-src 'self'; worker-src 'self' blob:")), 3);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self'")), 0);
+  assert.equal(T.metaCspCaps(docWith("script-src 'self' https://notblob.example")), 0);
+  assert.equal(T.metaCspCaps(docWith("default-src 'self'")), 0);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:", "script-src 'self'")), 0);
+  assert.equal(T.metaCspCaps(docWith("default-src 'self', worker-src 'self' blob:")), 0);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src https://cdn.example")), 1);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src blob:")), 5);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src 'nonce-a' 'strict-dynamic'")), 7);
+  assert.equal(T.metaCspCaps(docWith("require-trusted-types-for 'script'")), 0);
+
+  // 4) 入口验证：DIRECT 站点不 hook Worker，SPOOF 站点会 hook Worker
+  for (const [host, expectHook] of [['baidu.com', false], ['example.com', true]]) {
+    class NativeWorker { terminate() {} }
+    const ctx = vm.createContext({
+      console, Intl, BigInt, location: { hostname: host, origin: `https://${host}` },
+      origin: `https://${host}`,
+      document: { baseURI: `https://${host}/`, dispatchEvent: () => true, addEventListener() {} },
+      CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      Blob: class Blob {}, URL: Object.assign(class extends URL {}, { createObjectURL: () => 'blob:x', revokeObjectURL() {} }),
+      Worker: NativeWorker, setTimeout() { return 1; }, clearTimeout() {},
+      addEventListener() {}, removeEventListener() {},
+      navigator: { language: 'zh-CN', languages: ['zh-CN'] },
+    });
+    vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis;', ctx);
+    vm.runInContext(read('src/geo-locale.js'), ctx);
+    assert.equal(ctx.Worker !== NativeWorker, expectHook, `${host} Worker hook 状态不符`);
+  }
+
+  // 6) 生成的 Worker 补丁源码在独立 Worker 环境可执行并同时伪装时区与语言
+  const workerPatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en']);
+  const wEnv = vm.createContext({ console, Intl, BigInt });
+  vm.runInContext(`globalThis.self = globalThis; globalThis.WorkerNavigator = class WorkerNavigator {
+    get language() { return 'zh-CN'; } get languages() { return ['zh-CN']; }
+  }; var navigator = new WorkerNavigator();`, wEnv);
+  vm.runInContext(workerPatch, wEnv);
+  assert.equal(vm.runInContext('navigator.language', wEnv), 'en-US');
+  assert.equal(vm.runInContext('navigator.languages.join()', wEnv), 'en-US,en');
+  assert.equal(vm.runInContext('Intl.DateTimeFormat().resolvedOptions().timeZone', wEnv), 'America/New_York');
+  console.log('hookWorkers 检查通过');
 }
 
 // 状态应答：单次应答即摘除监听，不可被页面脚本事后探测
@@ -352,17 +630,19 @@ console.log('时区补丁检查通过');
   console.log('gen-rules 顺序分段与覆盖检查通过');
 }
 
-// background.js：documentLifecycle 过滤、仅忽略标签页已关闭错误
+// background.js：documentLifecycle 过滤、仅忽略标签页已关闭错误、webRequest CSP 预检与清理
 {
   const flush = () => new Promise(r => setImmediate(r));
-  let listener;
+  let listener, onResp, onRemoved;
   const warns = [];
   let iconCalls = 0;
   let nextErr = null;
   const bgCtx = vm.createContext({
-    console: { warn: (...a) => warns.push(a) },
+    console: { warn: (...a) => warns.push(a) }, URL,
     chrome: {
       runtime: { onMessage: { addListener: (fn) => { listener = fn; } } },
+      webRequest: { onResponseStarted: { addListener: (fn) => { onResp = fn; } } },
+      tabs: { onRemoved: { addListener: (fn) => { onRemoved = fn; } } },
       action: {
         setIcon: () => { iconCalls++; return nextErr ? Promise.reject(nextErr) : Promise.resolve(); },
         setTitle: () => Promise.resolve(),
@@ -381,47 +661,126 @@ console.log('时区补丁检查通过');
   listener('🇺🇸 ok', { tab: { id: 43 }, frameId: 0 });
   await flush();
   assert.equal(warns.length, 1, '其他 setIcon 错误应打印 warn');
-  console.log('background.js 生命周期与错误过滤检查通过');
+
+  // webRequest CSP 预检：覆盖 Google/Figma/LinkedIn/script-src 'self'/通配子域/子路径/Report-Only/hash/清理
+  const query = (tabId, frameId, url) => {
+    let ans;
+    listener({ type: 'worker-csp' }, { tab: { id: tabId }, frameId, url }, (v) => { ans = v; });
+    return ans;
+  };
+  const feed = (tabId, frameId, url, headers) => onResp({
+    tabId, frameId, url,
+    responseHeaders: headers.map(([name, value]) => ({ name, value })),
+  });
+  assert.equal(query(9, 0, 'https://unseen.example/'), null, '未见过响应时返回 null');
+  const cspCases = [
+    ['https://www.google.com/', [['Content-Security-Policy', "require-trusted-types-for 'script'"]], 0],
+    ['https://www.figma.com/', [['Content-Security-Policy', "worker-src 'self'"]], 0],
+    ['https://www.linkedin.com/', [['Content-Security-Policy', "worker-src 'self' blob:; script-src 'nonce-a' https://static.licdn.com"]], 1],
+    ['https://app.example.com/', [['Content-Security-Policy', "worker-src 'self' blob:; script-src 'self'"]], 3],
+    ['https://app.example.com/b', [['Content-Security-Policy', "worker-src 'self' blob:; script-src blob:"]], 5],
+    ['https://sub.example.com/', [['Content-Security-Policy', "worker-src 'self' blob:; script-src https://*.example.com"]], 3],
+    ['https://example.com/', [['Content-Security-Policy', "worker-src 'self' blob:; script-src https://*.example.com"]], 1],
+    ['https://example.com./', [['Content-Security-Policy', "worker-src 'self' blob:; script-src *."]], 1],
+    ['https://example.com/sub', [['Content-Security-Policy', "worker-src 'self' blob:; script-src https://example.com/assets/"]], 1],
+    ['https://cursor.sh/login', [['Content-Security-Policy', "worker-src 'self' blob:; script-src 'nonce-a' 'strict-dynamic'"]], 7],
+    ['https://cursor.sh/ro', [['Content-Security-Policy-Report-Only', "worker-src 'self'"]], 7],
+    ['https://cursor.sh/none', [], 7],
+  ];
+  for (let i = 0; i < cspCases.length; i++) {
+    const [u, hdrs, exp] = cspCases[i];
+    feed(10, i, u, hdrs);
+    assert.equal(query(10, i, u + '#frag'), exp, `${u} CSP 位掩码不符`);
+  }
+  onRemoved(10);
+  assert.equal(query(10, 0, 'https://www.google.com/'), null, '关闭标签页后应清理 CSP 缓存');
+  console.log('background.js 生命周期、错误过滤与 CSP 预检检查通过');
 }
 
-// status.js：预渲染延迟上报、仅 bfcache(persisted) 重报、上下文失效后摘除监听
+// status.js：预渲染延迟上报、仅 bfcache(persisted) 重报、上下文失效后摘除监听、顶层与子 frame 的 CSP 桥接
 {
+  const flush = () => new Promise(r => setImmediate(r));
   const mkTarget = () => {
     const map = new Map();
     return {
       _map: map,
-      addEventListener(t, fn) { (map.get(t) || map.set(t, new Set()).get(t)).add(fn); },
+      addEventListener(t, fn, opts) { (map.get(t) || map.set(t, new Set()).get(t)).add(Object.assign(fn, { _once: !!(opts && opts.once) })); },
       removeEventListener(t, fn) { map.get(t)?.delete(fn); },
-      dispatchEvent(ev) { for (const fn of [...(map.get(ev.type) || [])]) fn(ev); return true; },
+      dispatchEvent(ev) {
+        for (const fn of [...(map.get(ev.type) || [])]) {
+          if (fn._once) map.get(ev.type)?.delete(fn);
+          fn(ev);
+        }
+        return !ev.defaultPrevented;
+      },
     };
   };
+  class MockCE {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail; this.cancelable = !!init.cancelable; this.defaultPrevented = false; }
+    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+  }
   const win = mkTarget();
+  win.top = win;
   const doc = Object.assign(mkTarget(), { prerendering: true });
   const sent = [];
-  const runtime = { id: 'ext-id', sendMessage: (m) => { sent.push(m); return Promise.resolve(); } };
+  const runtime = {
+    id: 'ext-id',
+    sendMessage: (m) => { sent.push(m); return Promise.resolve(m && m.type === 'worker-csp' ? 3 : undefined); },
+  };
   const sCtx = vm.createContext({
-    window: win, document: doc, chrome: { runtime },
-    CustomEvent: class CustomEvent {
-      constructor(type, init = {}) { this.type = type; this.detail = init.detail; }
-      preventDefault() {}
-    },
-    setInterval, clearInterval,
+    window: win, document: doc, chrome: { runtime }, CustomEvent: MockCE, setInterval, clearInterval,
   });
-  doc.addEventListener('v8m2qk7r.q', () => doc.dispatchEvent(new sCtx.CustomEvent('v8m2qk7r.r', { detail: '🇺🇸 ok' })));
+  let receivedCsp = null;
+  doc.addEventListener('v8m2qk7r.q', () => doc.dispatchEvent(new MockCE('v8m2qk7r.r', { detail: '🇺🇸 ok' })));
+  doc.addEventListener('v8m2qk7r.cr', (e) => { receivedCsp = e.detail; });
+  doc.addEventListener('v8m2qk7r.cp', (e) => e.preventDefault()); // 模拟 geo-locale.js 先运行
   vm.runInContext(read('src/status.js'), sCtx);
-  assert.equal(sent.length, 0, 'prerendering 期间不应上报');
+  await flush();
+  assert.equal(receivedCsp, '3', 'MAIN 先运行时应通过 CSP_PING 立即转发后台 CSP 位掩码');
+  assert.equal(sent.filter(m => typeof m === 'string').length, 0, 'prerendering 期间不应上报图标');
   doc.prerendering = false;
   doc.dispatchEvent({ type: 'prerenderingchange' });
-  assert.deepEqual(sent, ['🇺🇸 ok']);
+  assert.deepEqual(sent.filter(m => typeof m === 'string'), ['🇺🇸 ok']);
   win.dispatchEvent({ type: 'pageshow', persisted: false });
-  assert.equal(sent.length, 1, '普通 pageshow 不应重复上报');
+  assert.equal(sent.filter(m => typeof m === 'string').length, 1, '普通 pageshow 不应重复上报');
   win.dispatchEvent({ type: 'pageshow', persisted: true });
-  assert.equal(sent.length, 2, 'bfcache 恢复应重报');
+  assert.equal(sent.filter(m => typeof m === 'string').length, 2, 'bfcache 恢复应重报');
   runtime.id = undefined;
   win.dispatchEvent({ type: 'pageshow', persisted: true });
-  assert.equal(sent.length, 2);
+  assert.equal(sent.filter(m => typeof m === 'string').length, 2);
   assert.equal(win._map.get('pageshow').size, 0, '上下文失效后应摘除监听');
-  console.log('status.js 生命周期重报检查通过');
+
+  // 子 frame：不上报图标状态；仅在收到 CSP_REQ 时查后台，DIRECT 不发消息且 DOMContentLoaded 清理监听
+  const subSent = [];
+  const subWin = Object.assign(mkTarget(), { top: win });
+  const subDoc = mkTarget();
+  const subCtx = vm.createContext({
+    window: subWin, document: subDoc, CustomEvent: MockCE, setInterval, clearInterval,
+    chrome: { runtime: { id: 'ext-id', sendMessage: (m) => { subSent.push(m); return Promise.resolve(7); } } },
+  });
+  vm.runInContext(read('src/status.js'), subCtx);
+  assert.equal(subSent.length, 0, '子 frame 未收到 CSP_REQ 时不应发任何消息');
+  let subCsp = null;
+  subDoc.addEventListener('v8m2qk7r.cr', (e) => { subCsp = e.detail; });
+  subDoc.dispatchEvent(new MockCE('v8m2qk7r.cq', { cancelable: true }));
+  await flush();
+  assert.equal(subCsp, '7', 'ISOLATED 先运行时应响应 CSP_REQ 并转发后台 CSP');
+  assert.equal(subSent.length, 1);
+
+  // 后台返回 null（SW 缓存等）时也应派发空 CSP_RES 以释放 MAIN 的一次性监听
+  const nullWin = Object.assign(mkTarget(), { top: win });
+  const nullDoc = mkTarget();
+  const nullCtx = vm.createContext({
+    window: nullWin, document: nullDoc, CustomEvent: MockCE, setInterval, clearInterval,
+    chrome: { runtime: { id: 'ext-id', sendMessage: () => Promise.resolve(null) } },
+  });
+  let nullRes = 'unset';
+  nullDoc.addEventListener('v8m2qk7r.cr', (e) => { nullRes = e.detail; });
+  nullDoc.addEventListener('v8m2qk7r.cp', (e) => e.preventDefault());
+  vm.runInContext(read('src/status.js'), nullCtx);
+  await flush();
+  assert.equal(nullRes, '', '后台返回 null 时应派发空串 CSP_RES');
+  console.log('status.js 生命周期重报与 CSP 桥接检查通过');
 }
 
 if (existsSync(root + 'rules/accept-language.json')) {
