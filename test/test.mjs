@@ -579,7 +579,18 @@ console.log('时区补丁检查通过');
   assert.equal(dnrAcceptLanguage(rs1, 'http://2.0.0.1/'), ZH);
   assert.equal(dnrAcceptLanguage(rs1, 'http://10.1.2.3/'), null);
   assert.equal(dnrAcceptLanguage(rs1, 'http://wiki/'), null);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/'), null);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://sub.challenges.cloudflare.com/'), null);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://cloudflare.com/'), EN);
   assert.equal(rs1.some(r => (r.condition.excludedRequestDomains || []).includes('claude.ai')), false);
+
+  // manifest.json：两条 content_scripts 均排除 Cloudflare Turnstile，避免帧内主线程与 Worker 语言不一致
+  const manifest = JSON.parse(read('manifest.json'));
+  assert.equal(manifest.content_scripts.length, 2);
+  for (const cs of manifest.content_scripts) {
+    assert.equal(Array.isArray(cs.exclude_matches) && cs.exclude_matches.includes('*://*.challenges.cloudflare.com/*'), true,
+      `${cs.js.join(',')} 应排除 challenges.cloudflare.com`);
+  }
 
   // 2. 顺序：先 DIRECT 子域、后 SPOOF 父域 → 子域保留 zh-CN，父域其余子域落到 en-US 兜底
   const rs2 = buildRuleset(collectRuleGroups(null, [

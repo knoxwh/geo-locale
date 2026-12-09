@@ -21,6 +21,9 @@ export const ACCEPT_LANGUAGE_EN = 'en-US,en;q=0.9';
 // 单标签主机（无点），让它们保持浏览器默认值（内置规则把私网 IP 和单标签主机归为 DIRECT，DNR 表达不了；公网 IP 也会一并保持原值）。
 // URL 已被 Chrome 规范化（主机小写、punycode），所以这里不必考虑大写和 IDN。
 const FOREIGN_HOST_RE = '^[a-z][a-z0-9+.-]*://([^/?#@]*@)?[^/?#:@\\[]*\\.[a-z][a-z0-9-]*\\.?(:[0-9]+)?([/?#]|$)';
+// 与 manifest.json 的 exclude_matches 保持一致：Cloudflare Turnstile 验证框强制 Trusted Types 白名单，
+// 扩展不注入该帧；这里同步从 en-US 兜底排除，使其请求头 Accept-Language 与未补丁的 navigator.language 一致。
+const EXCLUDED_DOMAINS = ['challenges.cloudflare.com'];
 const RESOURCE_TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
   'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'];
 
@@ -99,7 +102,7 @@ export function buildRuleset(groups) {
   });
   rules.push({
     id: groups.length + 1, priority: 1, action: setAcceptLanguage(ACCEPT_LANGUAGE_EN),
-    condition: { regexFilter: FOREIGN_HOST_RE, resourceTypes: RESOURCE_TYPES },
+    condition: { regexFilter: FOREIGN_HOST_RE, excludedRequestDomains: EXCLUDED_DOMAINS, resourceTypes: RESOURCE_TYPES },
   });
   return rules;
 }

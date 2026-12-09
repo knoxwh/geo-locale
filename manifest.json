@@ -40,6 +40,9 @@
       "matches": [
         "*://*/*"
       ],
+      "exclude_matches": [
+        "*://*.challenges.cloudflare.com/*"
+      ],
       "js": [
         "src/cn-domains.js",
         "src/user-rules.js",
@@ -52,6 +55,9 @@
     {
       "matches": [
         "*://*/*"
+      ],
+      "exclude_matches": [
+        "*://*.challenges.cloudflare.com/*"
       ],
       "js": [
         "src/status.js"

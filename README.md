@@ -42,7 +42,10 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   (if a page's own worker call would already be blocked by CSP, the error is still attributed to the
   extension wrapper; `Content-Security-Policy-Report-Only` headers are not analyzed and may still emit
   reports; classic workers that rely on relative `importScripts` paths may still fail; set
-  `PATCH_WORKERS = false` to disable). `SharedWorker`, `ServiceWorker`, and nested workers are not patched.
+  `PATCH_WORKERS = false` to disable). `challenges.cloudflare.com` (Cloudflare Turnstile) enforces a
+  Trusted Types allowlist that prevents wrapping its workers, so it is excluded from both content-script
+  injection (`exclude_matches`) and the `en-US` `Accept-Language` catch-all rule to avoid frame/worker
+  language mismatch. `SharedWorker`, `ServiceWorker`, and nested workers are not patched.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays
   visible at 16px. Hover for host, matched rule and timezone.

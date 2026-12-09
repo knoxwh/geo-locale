@@ -32,6 +32,8 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/geo-loca
   只读预检响应头里的强制 CSP / Trusted Types（并结合页面 `<meta>` CSP），受限站点会自动回退原生，避免扩展主动触发拦截报错
   （但页面自己的 Worker 调用若本来就会被 CSP 拦下，报错仍会记在扩展包装层头上；report-only 策略不会分析，仍可能发报告；
   classic Worker 若依赖相对路径 `importScripts` 仍可能失败，可设为 `false` 关闭）；
+  `challenges.cloudflare.com`（Cloudflare Turnstile）强制 Trusted Types 白名单导致无法包装其 Worker，
+  已在 `manifest.json`（`exclude_matches`）与 `en-US` 请求头兜底规则中一并排除，避免验证框主线程与 Worker 语言不一致；
   `SharedWorker`、`ServiceWorker` 和嵌套 Worker 不处理。
 - 工具栏图标按标签页变色：**蓝紫** = 已伪装，**红橙** = 直连，**琥珀** = 补丁失败，**灰色**（默认）= 没注入。不用文字角标，16px 下图案不会被挡。
   鼠标悬停可看主机名、命中规则和时区。`src/status.js`（隔离环境，所有 frame）通过 `CustomEvent` 桥接主环境脚本与 `src/background.js`：
