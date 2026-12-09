@@ -1,18 +1,26 @@
 #!/usr/bin/env node
 // 用法：node scripts/gen-rules.mjs
 // 1. src/user-rules.js 不存在时，从 src/user-rules.example.js 复制一份；
-// 2. 生成 rules/zh-accept-language.json（declarativeNetRequest 静态规则，不进 git）：
+// 2. 生成 rules/accept-language.json（declarativeNetRequest 静态规则，不进 git）：
 //    请求的域名命中「国内域名表 + src/user-rules.js 和 src/geo-locale.js 里手写的 DIRECT 规则」时，
-//    把 Accept-Language 改成 zh-CN。requestDomains / excludedRequestDomains 同时匹配子域：
+//    把 Accept-Language 改成 zh-CN；其余请求（兜底的最低优先级一条）改成 en-US，
+//    但 IP 地址和单标签主机名除外（见 FOREIGN_HOST_RE），它们保持浏览器自己的值。
+//    requestDomains / excludedRequestDomains 同时匹配子域：
 //    - DOMAIN-SUFFIX 与单 IP 的 DIRECT / SPOOF 按规则顺序分段生成（前置 SPOOF 只排除其后的 DIRECT）；
 //    - 精确 DOMAIN 的 DIRECT 也会连带子域；精确 DOMAIN 的 SPOOF 不写入排除列表（避免误伤全部子域）；
-//    - 网段、DOMAIN-KEYWORD、DOMAIN-REGEX 写不进 requestDomains，不改请求头。
+//    - 网段、DOMAIN-KEYWORD、DOMAIN-REGEX 写不进 requestDomains：命中的 IP / 单标签主机保持原样，
+//      命中的普通域名只能落到兜底的 en-US。
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-export const ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9';
+export const ACCEPT_LANGUAGE_ZH = 'zh-CN,zh;q=0.9';
+export const ACCEPT_LANGUAGE_EN = 'en-US,en;q=0.9';
+// 兜底规则只匹配「带点、且最后一段以字母开头」的主机名：排除 IPv4 / IPv6 字面量（最后一段是数字或带 [）和
+// 单标签主机（无点），让它们保持浏览器默认值（内置规则把私网 IP 和单标签主机归为 DIRECT，DNR 表达不了；公网 IP 也会一并保持原值）。
+// URL 已被 Chrome 规范化（主机小写、punycode），所以这里不必考虑大写和 IDN。
+const FOREIGN_HOST_RE = '^[a-z][a-z0-9+.-]*://([^/?#@]*@)?[^/?#:@\\[]*\\.[a-z][a-z0-9-]*\\.?(:[0-9]+)?([/?#]|$)';
 const RESOURCE_TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
   'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'];
 
@@ -80,17 +88,20 @@ export function collectRuleGroups(userRulesFile = 'src/user-rules.js', userRules
   });
 }
 
+const setAcceptLanguage = (value) => ({ type: 'modifyHeaders', requestHeaders: [{ header: 'accept-language', operation: 'set', value }] });
+
+/** zh-CN 规则按分段顺序排，越靠前优先级越高；最后一条 en-US 兜底规则优先级最低（1），已被 zh-CN 改过的请求头不会再被它改 */
 export function buildRuleset(groups) {
-  return groups.map(({ requestDomains, excludedRequestDomains = [] }, i) => {
+  const rules = groups.map(({ requestDomains, excludedRequestDomains = [] }, i) => {
     const condition = { requestDomains, resourceTypes: RESOURCE_TYPES };
     if (excludedRequestDomains.length) condition.excludedRequestDomains = excludedRequestDomains;
-    return {
-      id: i + 1,
-      priority: groups.length - i,
-      action: { type: 'modifyHeaders', requestHeaders: [{ header: 'accept-language', operation: 'set', value: ACCEPT_LANGUAGE }] },
-      condition,
-    };
+    return { id: i + 1, priority: groups.length - i + 1, action: setAcceptLanguage(ACCEPT_LANGUAGE_ZH), condition };
   });
+  rules.push({
+    id: groups.length + 1, priority: 1, action: setAcceptLanguage(ACCEPT_LANGUAGE_EN),
+    condition: { regexFilter: FOREIGN_HOST_RE, resourceTypes: RESOURCE_TYPES },
+  });
+  return rules;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -101,9 +112,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const groups = collectRuleGroups();
   const ruleset = buildRuleset(groups);
   mkdirSync(root + 'rules', { recursive: true });
-  writeFileSync(root + 'rules/zh-accept-language.json', JSON.stringify(ruleset) + '\n');
+  writeFileSync(root + 'rules/accept-language.json', JSON.stringify(ruleset) + '\n');
   const totalDomains = groups.reduce((n, g) => n + g.requestDomains.length, 0);
   const totalExcl = groups.reduce((n, g) => n + g.excludedRequestDomains.length, 0);
-  const meta = `${ruleset.length > 1 ? `${ruleset.length} 条规则，` : ''}${totalDomains} 个域名${totalExcl ? `，排除 ${totalExcl} 个 SPOOF 覆盖域名` : ''}`;
-  console.log(`写入 rules/zh-accept-language.json: ${meta}`);
+  const meta = `${groups.length} 组 zh-CN 规则 + 1 条 en-US 兜底，${totalDomains} 个域名${totalExcl ? `，排除 ${totalExcl} 个 SPOOF 覆盖域名` : ''}`;
+  console.log(`写入 rules/accept-language.json: ${meta}`);
 }

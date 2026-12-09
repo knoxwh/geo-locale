@@ -1,9 +1,9 @@
 // 用法：node test/test.mjs
 // 1. 在 vm 里加载域名表、用户规则模板 src/user-rules.example.js 和主脚本（不打补丁），检查若干主机名的判定和命中规则；
 // 2. 检查域名表和用户规则的全局变量被主脚本取走后删掉；
-// 3. 在独立的 vm 环境里检查语言补丁（DIRECT）和只改时区（SPOOF）时语言不动，以及时区补丁的输出；
+// 3. 在独立的 vm 环境里检查语言补丁、DIRECT / SPOOF 整体安装后的语言与时区，以及时区补丁的输出；
 // 4. 对比 GEOSITE 查询和朴素实现；
-// 5. 检查 rules/zh-accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
+// 5. 检查 rules/accept-language.json（如已生成）与 src/user-rules.js + 内置规则 + 国内域名表生成的一致。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -85,11 +85,13 @@ assert.equal(zh('Object.isFrozen(navigator.languages) && navigator.languages ===
 assert.equal(zh('try { Navigator.prototype.language; "no error" } catch (e) { e instanceof TypeError }'), true);
 assert.equal(zh('try { Navigator.prototype.languages; "no error" } catch (e) { e instanceof TypeError }'), true);
 assert.equal(zh('new Intl.DateTimeFormat().resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.NumberFormat([]).resolvedOptions().locale'), 'zh-CN');
 assert.equal(zh('Intl.NumberFormat().resolvedOptions().locale'), 'zh-CN'); // 不带 new 也行
 assert.equal(zh('new Intl.Collator().resolvedOptions().locale'), 'zh-CN');
 assert.equal(zh('new Intl.NumberFormat("en-US").resolvedOptions().locale'), 'en-US'); // 显式传了的不动
 assert.equal(zh('new Date(0).toLocaleDateString("en-US", { timeZone: "UTC" })'), '1/1/1970');
 assert.equal(zh('new Date(0).toLocaleDateString(undefined, { timeZone: "UTC" })'), '1970/1/1');
+assert.equal(zh('new Date(0).toLocaleDateString([], { timeZone: "UTC" })'), '1970/1/1');
 assert.equal(zh('(1234.5).toLocaleString()'), new Intl.NumberFormat('zh-CN').format(1234.5));
 assert.equal(zh('Intl.DateTimeFormat().resolvedOptions().timeZone'), Intl.DateTimeFormat().resolvedOptions().timeZone); // 时区不动
 assert.equal(zh('Function.prototype.toString.call(Intl.NumberFormat)'), 'function NumberFormat() { [native code] }');
@@ -98,9 +100,57 @@ assert.equal(zh('Intl.DisplayNames.length'), 2);
 assert.equal(zh('"a".localeCompare.length'), 1);
 assert.equal(zh('try { Intl.PluralRules(); "no error" } catch (e) { e instanceof TypeError }'), true);
 const us = realm('America/New_York', null);
-assert.equal(us('navigator.language'), 'en-US'); // SPOOF 只改时区
+assert.equal(us('navigator.language'), 'en-US'); // 只传时区时语言不动
 assert.equal(us('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
 console.log('语言补丁检查通过');
+
+// 整体安装（不带 noInstall）：用「系统是中文」的 navigator 模拟，SPOOF 要同时得到美国时区和 en-US，DIRECT 只改语言
+function installed(hostname) {
+  const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname }, Intl, BigInt });
+  vm.runInContext(`globalThis.Navigator = class Navigator {
+      get language() { return 'zh-CN'; }
+      get languages() { return ['zh-CN', 'zh']; }
+    };
+    var navigator = new Navigator();`, c);
+  vm.runInContext(read('src/cn-domains.js'), c);
+  vm.runInContext(read('src/geo-locale.js'), c);
+  return (expr) => vm.runInContext(expr, c);
+}
+{
+  const spoof = installed('github.com');
+  assert.equal(spoof('navigator.language'), 'en-US');
+  assert.equal(spoof('navigator.languages.join()'), 'en-US,en');
+  assert.equal(spoof('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
+  assert.equal(spoof('new Intl.NumberFormat().resolvedOptions().locale'), 'en-US');
+  assert.equal(spoof('new Date(1.7e12).toLocaleString()'), '11/14/2023, 5:13:20 PM');
+  assert.equal(spoof('(1234567.5).toLocaleString()'), '1,234,567.5');
+  assert.equal(spoof('new Date(1.7e12).toLocaleString("de-DE")'), '14.11.2023, 17:13:20'); // 显式传了的不动，但仍是纽约时间
+  assert.equal(spoof('Intl.DateTimeFormat.supportedLocalesOf(["en-US", "zh-CN"]).join()'), 'en-US,zh-CN');
+  assert.equal(spoof('Function.prototype.toString.call(Date.prototype.toLocaleString)'), 'function toLocaleString() { [native code] }');
+  const direct = installed('www.baidu.com');
+  assert.equal(direct('navigator.language'), 'zh-CN');
+  assert.equal(direct('navigator.languages.join()'), 'zh-CN,zh');
+  assert.equal(direct('new Intl.NumberFormat().resolvedOptions().locale'), 'zh-CN');
+  assert.equal(direct('Intl.DateTimeFormat().resolvedOptions().timeZone'), Intl.DateTimeFormat().resolvedOptions().timeZone);
+  // 用真实 zh-CN 宿主子进程再验一次 SPOOF：避免主测试进程本身是 en-US 导致 Intl / toLocale* 假通过
+  const zhCheck = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+    assert.equal(new Intl.NumberFormat().resolvedOptions().locale, 'zh-CN');
+    const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname: 'github.com' }, Intl, BigInt });
+    vm.runInContext('globalThis.Navigator = class Navigator { get language() { return "zh-CN"; } get languages() { return ["zh-CN", "zh"]; } }; var navigator = new Navigator();', c);
+    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/cn-domains.js')}, 'utf8'), c);
+    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/geo-locale.js')}, 'utf8'), c);
+    const run = (e) => vm.runInContext(e, c);
+    assert.equal(run('new Intl.NumberFormat().resolvedOptions().locale'), 'en-US');
+    assert.equal(run('new Intl.NumberFormat([]).resolvedOptions().locale'), 'en-US');
+    assert.equal(run('new Date(1.7e12).toLocaleString()'), '11/14/2023, 5:13:20 PM');
+    assert.equal(run('new Date(1.7e12).toLocaleString([])'), '11/14/2023, 5:13:20 PM');
+    assert.equal(run('(1234567.5).toLocaleString()'), '1,234,567.5');
+    assert.equal(run('new Date(1.7e12).toString()'), 'Tue Nov 14 2023 17:13:20 GMT-0500 (Eastern Standard Time)');
+  `], { env: { ...process.env, LC_ALL: 'zh_CN.UTF-8' }, encoding: 'utf8' });
+  assert.equal(zhCheck.status, 0, zhCheck.stderr);
+  console.log('SPOOF / DIRECT 整体安装检查通过');
+}
 
 // 时区补丁：期望值是补丁在 Chrome 里与原生逐字核对过的输出（见 src/geo-locale.js 末尾「已知限制」4），改 Date 相关代码后用它防回归
 const tzGolden = {
@@ -217,13 +267,24 @@ console.log('时区补丁检查通过');
   console.log('状态单次应答检查通过');
 }
 
-// gen-rules：按规则顺序分段生成 DNR 规则；精确 DOMAIN 的 SPOOF 不连带排除子域；无掩码单 IPv4 支持
+// gen-rules：按规则顺序分段生成 DNR 规则；精确 DOMAIN 的 SPOOF 不连带排除子域；无掩码单 IPv4 与 en-US 兜底
 {
+  const ZH = 'zh-CN,zh;q=0.9';
+  const EN = 'en-US,en;q=0.9';
   const hostIn = (host, list = []) => list.some(d => host === d || host.endsWith('.' + d));
-  const dnrMatches = (rules, host) => rules.some(({ condition: c }) =>
-    hostIn(host, c.requestDomains) && !hostIn(host, c.excludedRequestDomains));
+  // 模拟 Chrome DNR 按 priority 降序匹配：高优先级 set 生效后，低优先级 set 不再覆写
+  const dnrAcceptLanguage = (rules, url) => {
+    const host = new URL(url).hostname.replace(/\.+$/, '');
+    for (const { action, condition: c } of [...rules].sort((a, b) => b.priority - a.priority)) {
+      if (c.requestDomains && !hostIn(host, c.requestDomains)) continue;
+      if (c.excludedRequestDomains && hostIn(host, c.excludedRequestDomains)) continue;
+      if (c.regexFilter && !new RegExp(c.regexFilter, c.isUrlFilterCaseSensitive ? '' : 'i').test(url)) continue;
+      return action.requestHeaders[0].value;
+    }
+    return null;
+  };
 
-  // 1. 前置 SPOOF 覆盖内置规则/GEOSITE，精确 DOMAIN 的 SPOOF 不误伤子域，单 IP 支持
+  // 1. 前置 SPOOF 排除内置规则/GEOSITE 后落到 en-US 兜底；精确 DOMAIN 的 SPOOF 不误伤子域；单 IP 支持
   const rs1 = buildRuleset(collectRuleGroups(null, [
     'DOMAIN-SUFFIX,zhihu.com,SPOOF',
     'DOMAIN-SUFFIX,foo.cn,SPOOF',
@@ -231,42 +292,63 @@ console.log('时区补丁检查通过');
     'DOMAIN-SUFFIX,claude.ai,SPOOF',
     'IP-CIDR,2.0.0.1,DIRECT',
   ]));
-  assert.equal(dnrMatches(rs1, 'zhihu.com'), false);
-  assert.equal(dnrMatches(rs1, 'www.zhihu.com'), false);
-  assert.equal(dnrMatches(rs1, 'foo.cn'), false);
-  assert.equal(dnrMatches(rs1, 'sub.foo.cn'), false);
-  assert.equal(dnrMatches(rs1, 'gov.cn'), true);
-  assert.equal(dnrMatches(rs1, 'www.baidu.com'), true, '精确 DOMAIN 的 SPOOF 不应排除子域');
-  assert.equal(dnrMatches(rs1, '2.0.0.1'), true);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://zhihu.com/'), EN);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://www.zhihu.com/'), EN);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://foo.cn/'), EN);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://x.foo.cn/'), EN);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://gov.cn/'), ZH);
+  assert.equal(dnrAcceptLanguage(rs1, 'https://www.baidu.com/'), ZH, '精确 DOMAIN 的 SPOOF 不应排除子域');
+  assert.equal(dnrAcceptLanguage(rs1, 'http://2.0.0.1/'), ZH);
+  assert.equal(dnrAcceptLanguage(rs1, 'http://10.1.2.3/'), null);
+  assert.equal(dnrAcceptLanguage(rs1, 'http://wiki/'), null);
   assert.equal(rs1.some(r => (r.condition.excludedRequestDomains || []).includes('claude.ai')), false);
 
-  // 2. 顺序：先 DIRECT 子域、后 SPOOF 父域 → 子域保留直连，父域其余子域被排除
+  // 2. 顺序：先 DIRECT 子域、后 SPOOF 父域 → 子域保留 zh-CN，父域其余子域落到 en-US 兜底
   const rs2 = buildRuleset(collectRuleGroups(null, [
     'DOMAIN-SUFFIX,a.foo.cn,DIRECT',
     'DOMAIN-SUFFIX,foo.cn,SPOOF',
   ]));
-  assert.equal(rs2.length, 2);
+  assert.equal(rs2.length, 3); // 两段 zh-CN + 一条 en-US 兜底
   assert.equal(rs2[0].priority > rs2[1].priority, true);
-  assert.equal(dnrMatches(rs2, 'a.foo.cn'), true);
-  assert.equal(dnrMatches(rs2, 'x.a.foo.cn'), true);
-  assert.equal(dnrMatches(rs2, 'b.foo.cn'), false);
-  assert.equal(dnrMatches(rs2, 'foo.cn'), false);
-  assert.equal(dnrMatches(rs2, 'gov.cn'), true);
+  assert.equal(dnrAcceptLanguage(rs2, 'https://a.foo.cn/'), ZH);
+  assert.equal(dnrAcceptLanguage(rs2, 'https://x.a.foo.cn/'), ZH);
+  assert.equal(dnrAcceptLanguage(rs2, 'https://b.foo.cn/'), EN);
+  assert.equal(dnrAcceptLanguage(rs2, 'https://foo.cn/'), EN);
+  assert.equal(dnrAcceptLanguage(rs2, 'https://gov.cn/'), ZH);
 
-  // 3. 顺序：先 DIRECT 父域、后 SPOOF 子域（死规则）→ 子域仍直连
+  // 3. 顺序：先 DIRECT 父域、后 SPOOF 子域（死规则）→ 子域仍 zh-CN
   const rs3 = buildRuleset(collectRuleGroups(null, [
     'DOMAIN-SUFFIX,foo.cn,DIRECT',
     'DOMAIN-SUFFIX,a.foo.cn,SPOOF',
   ]));
-  assert.equal(dnrMatches(rs3, 'a.foo.cn'), true);
+  assert.equal(dnrAcceptLanguage(rs3, 'https://a.foo.cn/'), ZH);
 
-  // 4. 顺序：先 SPOOF 父域、后 DIRECT 子域（死规则）→ 子域不被直连
+  // 4. 顺序：先 SPOOF 父域、后 DIRECT 子域（死规则）→ 子域落到 en-US 兜底
   const rs4 = buildRuleset(collectRuleGroups(null, [
     'DOMAIN-SUFFIX,foo.cn,SPOOF',
     'DOMAIN-SUFFIX,a.foo.cn,DIRECT',
   ]));
-  assert.equal(dnrMatches(rs4, 'a.foo.cn'), false);
+  assert.equal(dnrAcceptLanguage(rs4, 'https://a.foo.cn/'), EN);
   assert.equal('excludedRequestDomains' in buildRuleset([{ requestDomains: ['a.com'] }])[0].condition, false);
+
+  // 5. en-US 兜底：优先级最低、id 不重复；只匹配带点且最后一段是字母的主机，IP 与单标签主机不匹配
+  for (const rs of [rs1, rs2, buildRuleset([])]) {
+    const en = rs[rs.length - 1];
+    assert.equal(en.priority, 1);
+    assert.equal(en.action.requestHeaders[0].value, EN);
+    assert.equal(rs.slice(0, -1).every(r => r.priority > 1 && r.action.requestHeaders[0].value === ZH), true);
+    assert.equal(new Set(rs.map(r => r.id)).size, rs.length);
+  }
+  const enCond = rs2[2].condition;
+  const enRe = new RegExp(enCond.regexFilter, enCond.isUrlFilterCaseSensitive ? '' : 'i');
+  for (const u of ['http://www.example.net:8090/', 'https://github.com', 'https://EXAMPLE.COM/', 'https://a.b.c/x?y=1', 'https://u:p@foo.com/',
+    'https://foo.com.:443/', 'wss://foo.io/s', 'http://xn--fiqs8s.xn--fiqs8s/', 'https://foo.com#h', 'http://wiki.local/']) {
+    assert.equal(enRe.test(u), true, u);
+  }
+  for (const u of ['http://10.1.2.3/', 'http://192.168.0.1:8080/x', 'http://[::1]/', 'http://[fe80::1]:3000/', 'http://wiki/a.b',
+    'http://wiki./', 'http://wiki:8080/a.b', 'http://localhost:3000/', 'http://u@10.0.0.1/x.com', 'http://1.2.3.4./']) {
+    assert.equal(enRe.test(u), false, u);
+  }
   console.log('gen-rules 顺序分段与覆盖检查通过');
 }
 
@@ -342,11 +424,11 @@ console.log('时区补丁检查通过');
   console.log('status.js 生命周期重报检查通过');
 }
 
-if (existsSync(root + 'rules/zh-accept-language.json')) {
-  assert.deepEqual(JSON.parse(read('rules/zh-accept-language.json')), buildRuleset(collectRuleGroups()),
-    'rules/zh-accept-language.json 过期，运行 node scripts/gen-rules.mjs');
-  console.log('rules/zh-accept-language.json 与规则一致');
+if (existsSync(root + 'rules/accept-language.json')) {
+  assert.deepEqual(JSON.parse(read('rules/accept-language.json')), buildRuleset(collectRuleGroups()),
+    'rules/accept-language.json 过期，运行 node scripts/gen-rules.mjs');
+  console.log('rules/accept-language.json 与规则一致');
 } else {
-  console.log('rules/zh-accept-language.json 未生成，跳过一致性检查（运行 node scripts/gen-rules.mjs）');
+  console.log('rules/accept-language.json 未生成，跳过一致性检查（运行 node scripts/gen-rules.mjs）');
 }
 console.log('全部通过');

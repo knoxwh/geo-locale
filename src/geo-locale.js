@@ -1,11 +1,13 @@
 /*
  * ========================= 使用说明 =========================
  * 1. 是否伪装由页面 location.hostname 在运行时按 RULES 判断。
- *    HTTP 请求头 Accept-Language 在页面脚本之外，由 declarativeNetRequest 静态规则 rules/zh-accept-language.json 改：
+ *    HTTP 请求头 Accept-Language 在页面脚本之外，由 declarativeNetRequest 静态规则 rules/accept-language.json 改：
  *    scripts/gen-rules.mjs 从 DIRECT 规则和国内域名表生成它，改了 RULES 要重新运行（node test/test.mjs 会检查两者是否一致）。
- *    它只能按请求域名匹配，所以 IP-CIDR、DOMAIN-KEYWORD、DOMAIN-REGEX 命中的站点只改页面里的语言，请求头不变。
+ *    它只能按请求域名匹配：请求域名命中 DIRECT 规则的发 zh-CN，其余带点、顶级域是字母的域名发 en-US；
+ *    IP 地址和单标签主机名不改请求头，所以 IP-CIDR 与单标签的 DIRECT 站点只改页面里的语言。
+ *    DOMAIN-KEYWORD、DOMAIN-REGEX 命中的普通域名，请求头会是 en-US，只有页面里的语言是 DIRECT_LANGUAGES。
  *    - DIRECT：时区不动，页面看到的就是系统真实时区；语言改成 DIRECT_LANGUAGES。
- *    - SPOOF ：伪装成 TARGET_TZ；也可写 SPOOF:Europe/London 指定别的时区。
+ *    - SPOOF ：伪装成 TARGET_TZ，语言改成 SPOOF_LANGUAGES；也可写 SPOOF:Europe/London 指定别的时区。
  * 2. RULES 写法与 Clash 一致：'类型,值,策略'，从上往下，先命中先生效。
  *    支持的类型：
  *      DOMAIN          完整域名
@@ -38,6 +40,9 @@
 
   /** 直连（DIRECT）站点上页面看到的语言：navigator.language(s) 与 Intl / toLocale* 的默认语言。时区不动 */
   const DIRECT_LANGUAGES = ['zh-CN', 'zh'];
+
+  /** 伪装（SPOOF）站点上页面看到的语言，同上；跟美国时区配套，不随浏览器界面语言变 */
+  const SPOOF_LANGUAGES = ['en-US', 'en'];
 
   /** 给同源 iframe（含 about:blank / srcdoc）补丁 */
   const PATCH_IFRAMES = true;
@@ -435,6 +440,8 @@
       timeZone: tz, era: 'short', year: 'numeric', month: 'numeric', day: 'numeric',
       hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
     }));
+    // patchLanguage 已在取 NativeDTF 之前运行，所以 SPOOF 模式下 dtfName(undefined) 也会自动取到 en-US，
+    // 使 Date.prototype.toString() 的时区全称与伪装语言一致（与 dtfNameEn 等价）
     const dtfName = lazy(() => new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' }));
     const dtfNameEn = lazy(() => new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
 
@@ -895,7 +902,8 @@
         Object.defineProperty(NavProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
       }
 
-      // Intl 构造函数：第一个参数 locales 没传时补上 lang
+      // Intl 构造函数：第一个参数 locales 没传或传空数组 [] 时补上 lang
+      const isDefaultLocale = (v) => v === undefined || (Array.isArray(v) && v.length === 0);
       for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat',
         'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
         const Native = win.Intl[name];
@@ -905,20 +913,20 @@
           if (!new.target && !callable) return Reflect.apply(Native, this, arguments); // 让原生去报 "requires 'new'"
           const args = [];
           for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-          if (args[0] === undefined) args[0] = lang;
+          if (isDefaultLocale(args[0])) args[0] = lang;
           return Reflect.construct(Native, args, new.target || Fake);
         } }[name];
         wrapConstructor(win.Intl, name, Native, Fake);
       }
 
-      // toLocale* / localeCompare：第 index 个参数 locales 没传时补上 lang
+      // toLocale* / localeCompare：第 index 个参数 locales 没传或传空数组 [] 时补上 lang
       function defaultLocale(proto, key, index) {
         const orig = proto && proto[key];
         if (typeof orig !== 'function') return;
         const holder = { [key]() {
           const args = [];
           for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-          if (args[index] === undefined) args[index] = lang;
+          if (isDefaultLocale(args[index])) args[index] = lang;
           return Reflect.apply(orig, this, args);
         } };
         Object.defineProperty(holder[key], 'length', { value: orig.length });
@@ -1066,10 +1074,10 @@
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
-  // SPOOF：只改时区（语言保持浏览器自己的）；DIRECT：时区不动，只把语言改成 DIRECT_LANGUAGES。
-  // about:blank 等没有主机名的页面不动（由父页面的 iframe 钩子处理）
+  // SPOOF：改时区，语言改成 SPOOF_LANGUAGES；DIRECT：时区不动，只把语言改成 DIRECT_LANGUAGES。
+  // about:blank 等没有主机名的 DIRECT 页面不动（由父页面的 iframe 钩子处理）
   const tz = policy.mode === 'SPOOF' ? policy.tz : null;
-  const langs = policy.mode === 'DIRECT' && policy.host ? DIRECT_LANGUAGES : null;
+  const langs = policy.mode === 'SPOOF' ? SPOOF_LANGUAGES : policy.host ? DIRECT_LANGUAGES : null;
   let applied = false; // 是否真的打上了补丁
   if (tz || langs) {
     const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
@@ -1151,5 +1159,7 @@
   //    但个别时区在 1970 年以前的夏令时标记可能与 ICU 原生有出入。
   // 5. 本脚本只改 JS 层看到的时区与语言（HTTP 请求头 Accept-Language 由扩展的 declarativeNetRequest
   //    静态规则改写）；系统时区、其他 HTTP 头、TCP 指纹等不在管辖内。
+  //    页面脚本也改不到浏览器原生控件（如 <input type="date"> 的显示格式）和浏览器界面的语言，
+  //    它们仍跟随浏览器 / 系统设置。
 })();
 

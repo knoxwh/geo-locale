@@ -5,7 +5,10 @@
 Chrome (MV3) extension that switches timezone and language by region, using Clash-style rules
 (`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/geo-locale.js`:
 
-- **SPOOF** (everything else): pages see the timezone `America/New_York`; language is left to the browser.
+- **SPOOF** (everything else): pages see the timezone `America/New_York` and `en-US` as their language
+  (`navigator.language` = `en-US`, `navigator.languages` = `["en-US","en"]`, same default locale for
+  `Intl` / `toLocale*`), and requests send `Accept-Language: en-US,en;q=0.9`, whatever the browser's own
+  language is.
 - **DIRECT** (Chinese and intranet sites): timezone is left alone; pages see `zh-CN` as their language
   (`navigator.language(s)`, the default locale of `Intl` / `toLocale*`) and requests send
   `Accept-Language: zh-CN,zh;q=0.9`.
@@ -21,12 +24,18 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   by `GEOSITE,cn`. It loads right before the main script; the script takes it and deletes the global.
 - Your own rules (company intranet etc.) live in `src/user-rules.js`, which is git-ignored and checked
   before the built-in rules.
-- `Accept-Language` is set by a declarativeNetRequest static ruleset, `rules/zh-accept-language.json`
-  (git-ignored, generated): one rule whose `requestDomains` are the CN list plus the domains of the
-  DIRECT `DOMAIN-SUFFIX` / `DOMAIN` / single-IP rules (~109k entries; Chrome accepts it). It goes by the
-  domain of each request, so a third-party request from a Chinese page keeps the browser's header,
-  and a request to a Chinese domain from any page gets `zh-CN`. IP ranges, `DOMAIN-KEYWORD` and
-  `DOMAIN-REGEX` rules can't be expressed there, so on those sites only the in-page language changes.
+- `Accept-Language` is set by a declarativeNetRequest static ruleset, `rules/accept-language.json`
+  (git-ignored, generated): `zh-CN,zh;q=0.9` rules whose `requestDomains` are the CN list plus the
+  domains of the DIRECT `DOMAIN-SUFFIX` / `DOMAIN` / single-IP rules (~109k entries; Chrome accepts it),
+  and one lowest-priority catch-all that sets `en-US,en;q=0.9` for every other host with a dot and an
+  alphabetic last label. It goes by the domain of each request, so a request to a Chinese domain from any
+  page gets `zh-CN` and a request to anything else gets `en-US`, even from a Chinese page. IP addresses
+  and single-label hosts (`http://wiki/`) are left alone and keep the browser's header. IP ranges,
+  `DOMAIN-KEYWORD` and `DOMAIN-REGEX` rules can't be expressed in the ruleset: on those sites the in-page
+  language is `zh-CN`, and the header is the browser's for IPs and single-label hosts, `en-US` for ordinary domains.
+- Limits: page scripts can't change browser-native widgets (the display format of `<input type="date">`)
+  or the browser UI language; they follow the browser / OS. Workers are not patched by default
+  (`PATCH_WORKERS`), so they still see the browser's language and timezone.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays
   visible at 16px. Hover for host, matched rule and timezone.
@@ -36,7 +45,7 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
 ## Install
 
 1. `node scripts/gen-rules.mjs` (creates `src/user-rules.js` from `src/user-rules.example.js` if
-   missing, and writes `rules/zh-accept-language.json`).
+   missing, and writes `rules/accept-language.json`).
 2. `chrome://extensions` → turn on **Developer mode** → **Load unpacked** → pick this folder.
 3. If the Tampermonkey scripts "Fake Timezone" / "Fake Timezone 状态" are installed, disable them, or
    both will patch the same pages.
@@ -48,7 +57,7 @@ Put your own rules in `src/user-rules.js` (template: `src/user-rules.example.js`
 `RULES` in `src/geo-locale.js`. Then:
 
 ```sh
-node scripts/gen-rules.mjs   # regenerate rules/zh-accept-language.json
+node scripts/gen-rules.mjs   # regenerate rules/accept-language.json
 node test/test.mjs           # rule and language checks + ruleset in sync
 ```
 
