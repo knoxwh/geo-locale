@@ -484,6 +484,7 @@
     if (langs) patchLanguage(langs);
     if (!tz) {
       if (langs && OrigDTF) patchDirectDateNames(langs[0], OrigDTF);
+      if (shared.workerHref) patchWorkerBaseUrl(shared.workerHref);
       hookToString();
       return;
     }
@@ -1094,6 +1095,7 @@
       install(InstProto, 'toLocaleString', wrapFn(holder.toLocaleString));
     }
 
+    if (shared.workerHref) patchWorkerBaseUrl(shared.workerHref);
     hookToString();
 
     // ---------- 语言：navigator.language(s)，以及没传 locales 时 Intl / toLocale* 的默认语言 ----------
@@ -1195,6 +1197,105 @@
         for (const name of ['Instant', 'ZonedDateTime', 'PlainDate', 'PlainTime', 'PlainDateTime', 'PlainYearMonth', 'PlainMonthDay', 'Duration']) {
           defaultLocale(T[name] && T[name].prototype, 'toLocaleString', 0);
         }
+      }
+    }
+
+    // ---------- Worker 基准地址：同源 Worker 被 blob: 包装后还原 self.location 与相对路径解析 ----------
+
+    function patchWorkerBaseUrl(href) {
+      const NativeURL = win.URL;
+      if (typeof NativeURL !== 'function') return;
+      let base;
+      try { base = new NativeURL(href); } catch (e) { return; }
+
+      const locProto = win.WorkerLocation && win.WorkerLocation.prototype;
+      if (locProto) {
+        for (const key of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+          const old = Object.getOwnPropertyDescriptor(locProto, key);
+          if (!old || !old.get || !old.configurable) continue;
+          const origGet = old.get;
+          const val = base[key];
+          const holder = {
+            get [key]() {
+              try {
+                Reflect.apply(origGet, this, []); // 保留原生 receiver 校验（Illegal invocation）
+                return val;
+              } catch (e) { scrub(e); throw e; }
+            },
+          };
+          const get = disguise(Object.getOwnPropertyDescriptor(holder, key).get);
+          Object.defineProperty(locProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
+        }
+        const origLocStr = locProto.toString;
+        if (typeof origLocStr === 'function') {
+          const val = base.href;
+          const holder = {
+            toString() {
+              Reflect.apply(origLocStr, this, []);
+              return val;
+            },
+          };
+          Object.defineProperty(holder.toString, 'length', { value: origLocStr.length });
+          install(locProto, 'toString', wrapFn(holder.toString));
+        }
+      }
+
+      const resolveUrl = (val) => {
+        if (typeof val !== 'string' || /^[\x00-\x20]*[a-zA-Z][a-zA-Z\d+.-]*:/.test(val)) return val;
+        try { return new NativeURL(val, base).href; } catch (e) { return val; }
+      };
+
+      const wgsProto = win.WorkerGlobalScope && win.WorkerGlobalScope.prototype;
+      const fnHost = (key) => (wgsProto && Object.prototype.hasOwnProperty.call(wgsProto, key))
+        ? wgsProto
+        : (Object.prototype.hasOwnProperty.call(win, key) ? win : null);
+
+      const impHost = fnHost('importScripts');
+      if (impHost && typeof impHost.importScripts === 'function') {
+        const origImp = impHost.importScripts;
+        const holder = {
+          importScripts() {
+            const args = [];
+            for (let i = 0; i < arguments.length; i++) args[i] = resolveUrl(arguments[i]);
+            return Reflect.apply(origImp, this, args);
+          },
+        };
+        Object.defineProperty(holder.importScripts, 'length', { value: origImp.length });
+        install(impHost, 'importScripts', wrapFn(holder.importScripts));
+      }
+
+      const wrapUrlMethod = (target, key, idx) => {
+        const orig = target && target[key];
+        if (typeof orig !== 'function') return;
+        const holder = {
+          [key]() {
+            if (arguments.length <= idx) return Reflect.apply(orig, this, arguments);
+            const args = [];
+            for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+            args[idx] = resolveUrl(args[idx]);
+            return Reflect.apply(orig, this, args);
+          },
+        };
+        Object.defineProperty(holder[key], 'length', { value: orig.length });
+        install(target, key, wrapFn(holder[key]));
+      };
+      wrapUrlMethod(fnHost('fetch'), 'fetch', 0);
+      wrapUrlMethod(win.XMLHttpRequest && win.XMLHttpRequest.prototype, 'open', 1);
+
+      for (const name of ['Request', 'WebSocket', 'EventSource', 'Worker']) {
+        const Native = win[name];
+        if (typeof Native !== 'function') continue;
+        const Fake = { [name]: function () {
+          try {
+            if (!new.target) return Reflect.apply(Native, this, arguments);
+            if (arguments.length === 0) return Reflect.construct(Native, arguments, new.target);
+            const args = [];
+            for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
+            args[0] = resolveUrl(args[0]);
+            return Reflect.construct(Native, args, new.target);
+          } catch (e) { scrub(e); throw e; }
+        } }[name];
+        wrapConstructor(win, name, Native, Fake);
       }
     }
 
@@ -1363,10 +1464,13 @@
     }
   }
 
-  /** 把补丁源码生成成可以放进 Worker 的脚本文本；wholeScript=true 表示整份 Worker 脚本都是外层包装（用户代码在外部 URL） */
-  function buildWorkerPatchSource(tz, langs, patchFnSource, wholeScript) {
+  /** 把补丁源码生成成可以放进 Worker 的脚本文本；wholeScript=true 表示整份 Worker 脚本都是外层包装（用户代码在外部 URL），workerHref 为同源脚本原 URL */
+  function buildWorkerPatchSource(tz, langs, patchFnSource, wholeScript, workerHref) {
     const lines = wholeScript ? 1e9 : patchFnSource.split('\n').length;
-    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', { workerLines: ' + lines + ' }, ' + JSON.stringify(langs) + ');\n';
+    const cfg = workerHref
+      ? '{ workerLines: ' + lines + ', workerHref: ' + JSON.stringify(workerHref) + ' }'
+      : '{ workerLines: ' + lines + ' }';
+    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', ' + cfg + ', ' + JSON.stringify(langs) + ');\n';
   }
 
   // Worker 包装能力位掩码（与 src/background.js 保持一致）：
@@ -1605,7 +1709,7 @@
                 ? (caps & (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)) === (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)
                 : isSameOrigin && (caps & (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN)) === (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN);
             if (canWrap) {
-              const patchSource = typeof getPatchSource === 'function' ? getPatchSource(!origBlob) : getPatchSource;
+              const patchSource = typeof getPatchSource === 'function' ? getPatchSource(!origBlob, isSameOrigin ? abs.href : null) : getPatchSource;
               let parts;
               if (origBlob) {
                 parts = [patchSource, origBlob];
@@ -1677,7 +1781,7 @@
     Object.assign(__GEO_LOCALE_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
       metaCspCaps, composeDataWorkerUrl, buildStatusLabel, installStatusResponder,
-      buildWorkerPatchSource: (tz, langs, wholeScript) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm), wholeScript),
+      buildWorkerPatchSource: (tz, langs, wholeScript, workerHref) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm), wholeScript, workerHref),
     });
     if (__GEO_LOCALE_TEST__.noInstall) return;
   }
@@ -1720,11 +1824,16 @@
       if (applied && typeof window !== 'undefined' && window === globalThis) {
         // 仅在 SPOOF（改了时区）站点启用 Worker 补丁；国内/内网 DIRECT 站点不包装，避免无谓拦截与相对路径风险
         // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
-        let workerConcatSrc = null, workerLoaderSrc = null;
+        let patchFnSrc = null, workerConcatSrc = null, workerLoaderSrc = null;
         const getWorkerSource = PATCH_WORKERS && tz
-          ? (wholeScript) => wholeScript
-            ? (workerLoaderSrc || (workerLoaderSrc = buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm), true)))
-            : (workerConcatSrc || (workerConcatSrc = buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm), false)))
+          ? (wholeScript, workerHref) => {
+            if (workerHref) {
+              return buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), wholeScript, workerHref);
+            }
+            return wholeScript
+              ? (workerLoaderSrc || (workerLoaderSrc = buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), true)))
+              : (workerConcatSrc || (workerConcatSrc = buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), false)));
+          }
           : null;
         const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
         if (PATCH_IFRAMES) {
@@ -1791,10 +1900,11 @@
   //    后台通过 webRequest 只读预检响应头里的 CSP / Trusted Types，页面内同步校验 <meta> CSP，
   //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；离线 Service Worker 缓存等未经过 webRequest
   //    的页面会保守跳过同源 Worker 包装。
-  //    副作用：被包装后同源 / blob: worker 内的 self.location 会变成 blob: 地址，data: worker 的 self.location.href 会包含拼接的
+  //    副作用：同源 Worker 被 blob: 包装后会还原 self.location 与常用相对 URL 解析（importScripts / fetch / Request /
+  //    XMLHttpRequest.open / WebSocket / EventSource / Worker；若脚本地址发生 HTTP 重定向，仍按请求时的原 URL）；
+  //    blob: Worker 的 self.location 会变成新的 blob: 地址，data: Worker 的 self.location.href 会包含拼接的
   //    补丁源码（保留原 JS MIME 与 utf-8，去掉 ;base64 等参数；非 UTF-8 字符集回退原生），classic blob:/data: Worker 开头的
-  //    "use strict" 会失效，data: module Worker 若有静态外链 import 会在顶层补丁之前执行，classic 同源 Worker 里依赖相对路径
-  //    importScripts 的站点可能失败（可在顶部设为 false 关闭）。
+  //    "use strict" 会失效，data: module Worker 若有静态外链 import 会在顶层补丁之前执行（可在顶部设 PATCH_WORKERS = false 关闭）。
   //    SharedWorker 和 ServiceWorker（脚本由浏览器按注册地址加载）不处理；
   //    Worker 里再创建的嵌套 Worker 也不处理。
   // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame

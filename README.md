@@ -41,8 +41,9 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   `<meta>` CSP) so restricted sites fall back to native without triggering extra extension errors
   (if a page's own worker call would already be blocked by CSP, the error is still attributed to the
   extension wrapper; `Content-Security-Policy-Report-Only` headers are not analyzed and may still emit
-  reports; classic workers that rely on relative `importScripts` paths may still fail; set
-  `PATCH_WORKERS = false` to disable). `challenges.cloudflare.com` (Cloudflare Turnstile) enforces a
+  reports; wrapped same-origin workers restore `self.location` and relative URL resolution for
+  `importScripts` / `fetch` / `Request` / `XHR` / `WebSocket` / `EventSource` / `Worker`, using the
+  requested script URL if it redirects; set `PATCH_WORKERS = false` to disable). `challenges.cloudflare.com` (Cloudflare Turnstile) enforces a
   Trusted Types allowlist that prevents wrapping its workers, so it is excluded from both content-script
   injection (`exclude_matches`) and the `en-US` `Accept-Language` catch-all rule to avoid frame/worker
   language mismatch. `SharedWorker`, `ServiceWorker`, and nested workers are not patched. Wrapped native

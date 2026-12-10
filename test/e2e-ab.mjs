@@ -35,7 +35,7 @@ const KNOWN = [
 function realmProbe(g) {
   const out = {};
   const errStr = (label, f) => {
-    try { const r = f(); return 'ok:' + typeof r; } catch (e) {
+    try { const r = f(); if (r && typeof r.then === 'function') r.then(() => {}, () => {}); return 'ok:' + typeof r; } catch (e) {
       try { if (typeof e.stack === 'string' && /chrome-extension:\/\//.test(e.stack)) out['stackExt.' + label] = true; } catch (_) { /* ignore */ }
       const own = e && e.name && g[e.name] && e instanceof g[e.name] ? '' : ' (other realm)';
       return 'THROW ' + (e && e.name) + ': ' + (e && e.message) + own;
@@ -95,6 +95,18 @@ function realmProbe(g) {
   shape('Worker', g, 'Worker');
   shape('URL.createObjectURL', g.URL, 'createObjectURL');
   shape('URL.revokeObjectURL', g.URL, 'revokeObjectURL');
+  if (g.WorkerLocation) {
+    for (const k of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'toString']) {
+      shape('WorkerLocation.prototype.' + k, g.WorkerLocation.prototype, k);
+    }
+    if (g.WorkerGlobalScope) {
+      for (const k of ['importScripts', 'fetch']) shape('WorkerGlobalScope.prototype.' + k, g.WorkerGlobalScope.prototype, k);
+      keys('WorkerGlobalScope.prototype', g.WorkerGlobalScope.prototype);
+    }
+    if (g.XMLHttpRequest) shape('XMLHttpRequest.prototype.open', g.XMLHttpRequest.prototype, 'open');
+    for (const c of ['Request', 'WebSocket', 'EventSource']) shape(c, g, c);
+    keys('WorkerLocation.prototype', g.WorkerLocation.prototype);
+  }
   if (g.document) {
     if (g.Document) shape('Document.prototype.lastModified', g.Document.prototype, 'lastModified');
     for (const k of ['appendChild', 'insertBefore', 'replaceChild']) shape('Node.prototype.' + k, g.Node.prototype, k);
@@ -256,8 +268,8 @@ async function pageMain(OTHER_ORIGIN, PERF) {
   });
   const blobOf = (src, type) => URL.createObjectURL(new Blob([src], { type: type || 'text/javascript' }));
   const body = probeSrc + '\npostMessage(realmProbe(self));';
-  R['workers/url-classic'] = await work(() => new Worker('/w.js'));
-  R['workers/url-module'] = await work(() => new Worker('/wm.js', { type: 'module' }));
+  R['workers/url-classic'] = await work(() => new Worker('/sub/w.js?backend=unary&session=s1#frag'));
+  R['workers/url-module'] = await work(() => new Worker('/sub/wm.js?backend=unary&session=s1#frag', { type: 'module' }));
   R['workers/blob-classic'] = await work(() => new Worker(blobOf(body)));
   R['workers/blob-module'] = await work(() => new Worker(blobOf(body), { type: 'module' }));
   R['workers/iframe-ctor'] = await work(() => { const f = mk(); box.appendChild(f); return new f.contentWindow.Worker(blobOf(body)); });
@@ -317,10 +329,52 @@ function startServer() {
       case '/frame': return send('text/html', `<!doctype html><meta charset="utf-8">${early}<script src="/probe.js"></script><script>parent.postMessage(Object.assign(realmProbe(window), { early: window.__early, lastModified: document.lastModified }), '*');</script>`,
         { 'last-modified': 'Mon, 15 Jul 2024 12:34:56 GMT' });
       case '/probe.js': return send('text/javascript', probe);
-      case '/w.js': return send('text/javascript', probe + 'postMessage(realmProbe(self));');
-      case '/wm.js': return send('text/javascript', probe + 'postMessage(realmProbe(self)); export {};');
+      case '/sub/w-helper.js': return send('text/javascript', 'self.__helperLoc = [location.pathname, location.search, location.hash].join("|");');
+      case '/sub/w-nested.js': return send('text/javascript', 'postMessage(location.pathname);');
+      case '/sub/w.js': return send('text/javascript', probe + `
+        (async () => {
+          const r = realmProbe(self);
+          r.loc = {
+            href: location.href, origin: location.origin, protocol: location.protocol,
+            host: location.host, hostname: location.hostname, port: location.port,
+            pathname: location.pathname, search: location.search, hash: location.hash,
+            str: String(location), isWL: location instanceof WorkerLocation,
+            relUrl: new URL('./w-helper.js', location).href,
+          };
+          importScripts('./w-helper.js');
+          r.relImportScripts = self.__helperLoc;
+          r.relReq = [new Request('w-helper.js').url, new Request('../echo').url, new Request('/echo').url, new Request('').url];
+          r.relFetch = [(await (await fetch('../echo')).json()).ok, (await (await fetch('/echo')).json()).ok];
+          r.relXhr = await new Promise((res) => { const x = new XMLHttpRequest(); x.open('GET', '../echo'); x.onload = () => res(JSON.parse(x.responseText).ok); x.onerror = () => res('err'); x.send(); });
+          r.relWsBad = (() => { try { new WebSocket('/ws#h'); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })();
+          r.relEs = await new Promise((res) => { const es = new EventSource('../sse'); es.onopen = () => { const u = es.url; es.close(); res(u); }; es.onerror = () => { es.close(); res('err'); }; });
+          r.relNested = await new Promise((res) => { const nw = new Worker('./w-nested.js'); nw.onmessage = (e) => { nw.terminate(); res(e.data); }; nw.onerror = (e) => res('err:' + e.message); });
+          postMessage(r);
+        })();
+      `);
+      case '/sub/wm.js': return send('text/javascript', probe + `
+        (async () => {
+          const r = realmProbe(self);
+          r.loc = {
+            href: location.href, origin: location.origin, protocol: location.protocol,
+            host: location.host, hostname: location.hostname, port: location.port,
+            pathname: location.pathname, search: location.search, hash: location.hash,
+            str: String(location), isWL: location instanceof WorkerLocation,
+            relUrl: new URL('./w-helper.js', location).href,
+          };
+          r.relReq = [new Request('w-helper.js').url, new Request('../echo').url, new Request('/echo').url, new Request('').url];
+          r.relFetch = [(await (await fetch('../echo')).json()).ok, (await (await fetch('/echo')).json()).ok];
+          r.relXhr = await new Promise((res) => { const x = new XMLHttpRequest(); x.open('GET', '../echo'); x.onload = () => res(JSON.parse(x.responseText).ok); x.onerror = () => res('err'); x.send(); });
+          r.relWsBad = (() => { try { new WebSocket('/ws#h'); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })();
+          r.relEs = await new Promise((res) => { const es = new EventSource('../sse'); es.onopen = () => { const u = es.url; es.close(); res(u); }; es.onerror = () => { es.close(); res('err'); }; });
+          r.relNested = await new Promise((res) => { const nw = new Worker('./w-nested.js'); nw.onmessage = (e) => { nw.terminate(); res(e.data); }; nw.onerror = (e) => res('err:' + e.message); });
+          postMessage(r);
+        })();
+        export {};
+      `);
       case '/sw.js': return send('text/javascript', probe + 'onconnect = (e) => e.ports[0].postMessage(realmProbe(self));');
-      case '/echo': return send('application/json', JSON.stringify({ al: req.headers['accept-language'] || null }));
+      case '/sse': return send('text/event-stream', ': ok\n\n');
+      case '/echo': return send('application/json', JSON.stringify({ al: req.headers['accept-language'] || null, ok: true }));
       case '/favicon.ico': res.writeHead(204); return res.end();
       default: res.writeHead(404); return res.end();
     }
@@ -465,13 +519,25 @@ async function main() {
     console.log(nativeNY.browser);
     const chromeMajor = Number((nativeNY.browser.match(/Chrome\/(\d+)/) || [])[1]) || 0;
     if (VERBOSE) console.log(JSON.stringify(nativeNY.pages.spoof).slice(0, 1500));
-    // 基准本身要对：Chrome 必须真的跑在目标时区和语言里，否则比较没有意义
+    // 基准本身要对：Chrome 必须真的跑在目标时区和语言里，且 Worker 基准探针全部成功（避免两侧同时报错误判为一致）
     const sanity = (r, tz, lang) => {
-      const top = r.pages[Object.keys(r.pages)[0]].result.top || {};
+      const page = r.pages[Object.keys(r.pages)[0]].result || {};
+      const top = page.top || {};
       const res = String(top['v.resolved']), nav = String(top['v.navigator']);
       if (!res.includes(`"timeZone":"${tz}"`) || !res.includes(`"locale":"${lang}"`) || !nav.startsWith(`["${lang}"`)) {
         console.error(`原生基准没有跑在目标时区 / 语言里（期望 ${tz} / ${lang}，TZ 或 --lang 未生效）：`, top['v.resolved'], top['v.navigator']);
         process.exit(2);
+      }
+      for (const [k, p] of [['workers/url-classic', '/sub/w.js'], ['workers/url-module', '/sub/wm.js']]) {
+        const w = page[k] || {};
+        const ok = w.loc && w.loc.pathname === p && w.loc.search === '?backend=unary&session=s1' && w.loc.hash === '#frag'
+          && w.loc.isWL === true && Array.isArray(w.relFetch) && w.relFetch[0] === true && w.relFetch[1] === true
+          && w.relXhr === true && typeof w.relEs === 'string' && w.relEs.endsWith('/sse') && w.relNested === '/sub/w-nested.js'
+          && (k !== 'workers/url-classic' || w.relImportScripts === '/sub/w.js|?backend=unary&session=s1|#frag');
+        if (!ok) {
+          console.error(`原生基准 ${k} 相对 URL / WorkerLocation 探针异常：`, JSON.stringify({ loc: w.loc, relImportScripts: w.relImportScripts, relFetch: w.relFetch, relXhr: w.relXhr, relEs: w.relEs, relNested: w.relNested }));
+          process.exit(2);
+        }
       }
     };
     sanity(nativeNY, 'America/New_York', 'en-US');

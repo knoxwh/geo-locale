@@ -31,7 +31,8 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/geo-loca
   SPOOF 站点的专用 Worker 默认用 `blob:` 包装（`PATCH_WORKERS`），使其时区与语言跟页面一致；后台借助 `webRequest` 权限
   只读预检响应头里的强制 CSP / Trusted Types（并结合页面 `<meta>` CSP），受限站点会自动回退原生，避免扩展主动触发拦截报错
   （但页面自己的 Worker 调用若本来就会被 CSP 拦下，报错仍会记在扩展包装层头上；report-only 策略不会分析，仍可能发报告；
-  classic Worker 若依赖相对路径 `importScripts` 仍可能失败，可设为 `false` 关闭）；
+  被包装的同源 Worker 会还原 `self.location` 与 `importScripts` / `fetch` / `Request` / XHR / `WebSocket` / `EventSource` / `Worker`
+  的相对 URL 解析，若脚本发生 HTTP 重定向仍按请求时的原 URL；可设 `PATCH_WORKERS = false` 关闭）；
   `challenges.cloudflare.com`（Cloudflare Turnstile）强制 Trusted Types 白名单导致无法包装其 Worker，
   已在 `manifest.json`（`exclude_matches`）与 `en-US` 请求头兜底规则中一并排除，避免验证框主线程与 Worker 语言不一致；
   `SharedWorker`、`ServiceWorker` 和嵌套 Worker 不处理。被包装的原生方法抛错时会从 `Error.stack` 剔除

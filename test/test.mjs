@@ -636,9 +636,9 @@ console.log('时区补丁检查通过');
   // 1) 未收到后台 CSP 前安全关闭同源、允许 blob/data 直接拼接（9）；收到 caps=15 后同源/blob/module/data 均正常；TrustedScriptURL 直接放行
   {
     const h = makeHarness();
-    let patchBuilds = 0;
-    const state = T.hookWorkers(h.win, h.shared, () => { patchBuilds++; return '/*PATCH*/\n'; });
-    assert.equal(patchBuilds, 0, '安装 hookWorkers 时不应提前生成补丁源码');
+    const patchCalls = [];
+    const state = T.hookWorkers(h.win, h.shared, (whole, href) => { patchCalls.push([whole, href ?? null]); return '/*PATCH*/\n'; });
+    assert.equal(patchCalls.length, 0, '安装 hookWorkers 时不应提前生成补丁源码');
     assert.equal(h.constructed.length, 0, '不应启动任何探测 Worker');
     assert.equal(state.caps, 9, '收到后台响应前默认只放行 classic blob 与 data 直接拼接（9）');
     assert.equal(h.docEvents.some(e => e.type === 'v8m2qk7r.cq'), true, '应向 status.js 发起 CSP 查询');
@@ -658,7 +658,7 @@ console.log('时区补丁检查通过');
     new h.win.Worker(dpBlob);
     assert.equal(h.constructed.at(-1).url, dpBlob);
     h.win.trustedTypes.defaultPolicy = null;
-    assert.equal(patchBuilds, 0);
+    assert.equal(patchCalls.length, 0);
 
     // 收到后台响应前：同源、module blob 与未追踪 blob 均安全回退原生，仅 classic blob 直接拼接
     new h.win.Worker('./early.js');
@@ -687,19 +687,21 @@ console.log('时区补丁检查通过');
     assert.equal(decodeURIComponent(h.constructed.at(-1).url.slice('data:text/javascript,'.length)), '/*PATCH*/\n\npostMessage("ok")');
 
     // 跨域 Worker 直接放行
-    const buildsBeforeCross = patchBuilds;
+    const buildsBeforeCross = patchCalls.length;
     new h.win.Worker('https://other.test/w.js');
-    assert.equal(patchBuilds, buildsBeforeCross);
+    assert.equal(patchCalls.length, buildsBeforeCross);
     assert.equal(h.constructed.at(-1).url, 'https://other.test/w.js');
 
-    // 同源 classic Worker：包装 importScripts
-    new h.win.Worker('./w.js');
-    assert.equal(h.created.at(-1).text, '/*PATCH*/\nimportScripts("https://example.com/app/w.js");\n');
+    // 同源 classic Worker：包装 importScripts，并传入原脚本 URL 供还原 self.location 与相对路径
+    new h.win.Worker('./w.js?backend=a#h');
+    assert.equal(h.created.at(-1).text, '/*PATCH*/\nimportScripts("https://example.com/app/w.js?backend=a#h");\n');
+    assert.deepEqual(patchCalls.at(-1), [true, 'https://example.com/app/w.js?backend=a#h']);
 
-    // 页面自己创建的 classic blob: Worker 直接拼接原 Blob（不走 importScripts(blob:)，立刻 revoke 不必延迟）
+    // 页面自己创建的 classic blob: Worker 直接拼接原 Blob（不传 workerHref；不走 importScripts(blob:)，立刻 revoke 不必延迟）
     const origBlobUrl = h.win.URL.createObjectURL(new h.win.Blob(['postMessage(1);'], { type: 'text/javascript' }));
     new h.win.Worker(origBlobUrl);
     assert.equal(h.created.at(-1).text, '/*PATCH*/\npostMessage(1);');
+    assert.deepEqual(patchCalls.at(-1), [false, null]);
     h.win.URL.revokeObjectURL(origBlobUrl);
     assert.equal(h.revoked.includes(origBlobUrl), true, '直接拼接后原 blobUrl 应立即释放');
     h.revoked.length = 0;
@@ -887,6 +889,127 @@ console.log('时区补丁检查通过');
   const loaderStack = vm.runInContext('globalThis.__st', wEnv2);
   assert.equal(loaderStack.includes('blob:https://example.com/loader-1'), false, '整脚本包装模式不应残留外层 blob 包装帧');
   assert.match(loaderStack, /at extUser \(https:\/\/example\.com\/w\.js:/, '整脚本包装模式应保留用户脚本帧');
+
+  // 7) 同源 Worker 传入 workerHref：还原 WorkerLocation、相对 URL 解析、原生伪装与 receiver 校验；blob Worker 不改动
+  {
+    const targetUrl = 'https://example.com:8443/app/engine.js?backend=unary&session=s1#frag';
+    const basePatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en'], true, targetUrl);
+    const calls = { imp: [], fetch: [], req: [], xhr: [], ws: [], es: [], worker: [] };
+    const wEnv3 = vm.createContext({ console, Intl, BigInt, URL, __calls: calls });
+    vm.runInContext(`
+      globalThis.self = globalThis;
+      const realLoc = new URL('blob:https://example.com/fake-uuid');
+      globalThis.WorkerLocation = class WorkerLocation {
+        get href() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.href; }
+        get origin() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.origin; }
+        get protocol() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.protocol; }
+        get host() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.host; }
+        get hostname() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.hostname; }
+        get port() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.port; }
+        get pathname() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.pathname; }
+        get search() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.search; }
+        get hash() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.hash; }
+        toString() { if (!(this instanceof WorkerLocation)) throw new TypeError('Illegal invocation'); return realLoc.href; }
+      };
+      globalThis.WorkerGlobalScope = class WorkerGlobalScope {
+        importScripts(...u) { __calls.imp.push(u); }
+        fetch(u, init) { __calls.fetch.push([arguments.length, u, init]); return u; }
+      };
+      globalThis.Request = class Request {
+        constructor(u, init) {
+          if (arguments.length === 0) throw new TypeError('1 argument required');
+          this.url = u; __calls.req.push([u, init]);
+        }
+      };
+      globalThis.XMLHttpRequest = class XMLHttpRequest {
+        open(m, u) {
+          if (arguments.length < 2) throw new TypeError('2 arguments required');
+          __calls.xhr.push([m, u]);
+        }
+      };
+      globalThis.WebSocket = class WebSocket {
+        constructor(u) { if (arguments.length === 0) throw new TypeError('1 argument required'); this.url = u; __calls.ws.push(u); }
+      };
+      globalThis.WebSocket.OPEN = 1;
+      globalThis.EventSource = class EventSource {
+        constructor(u) { if (arguments.length === 0) throw new TypeError('1 argument required'); this.url = u; __calls.es.push(u); }
+      };
+      globalThis.EventSource.OPEN = 1;
+      globalThis.Worker = class Worker {
+        constructor(u) { if (arguments.length === 0) throw new TypeError('1 argument required'); this.url = u; __calls.worker.push(u); }
+      };
+      globalThis.location = new WorkerLocation();
+      Object.setPrototypeOf(globalThis, WorkerGlobalScope.prototype);
+    `, wEnv3);
+    vm.runInContext(basePatch, wEnv3, { filename: 'blob:https://example.com/base-1' });
+    const locRes = { ...vm.runInContext('({ href: location.href, origin: location.origin, protocol: location.protocol, host: location.host, hostname: location.hostname, port: location.port, pathname: location.pathname, search: location.search, hash: location.hash, str: String(location), relUrl: new URL("./sub.wasm", location).href, isWL: location instanceof WorkerLocation })', wEnv3) };
+    assert.deepEqual(locRes, {
+      href: targetUrl, origin: 'https://example.com:8443', protocol: 'https:',
+      host: 'example.com:8443', hostname: 'example.com', port: '8443',
+      pathname: '/app/engine.js', search: '?backend=unary&session=s1', hash: '#frag',
+      str: targetUrl, relUrl: 'https://example.com:8443/app/sub.wasm', isWL: true,
+    });
+    assert.throws(() => vm.runInContext('Object.getOwnPropertyDescriptor(WorkerLocation.prototype, "href").get.call({})', wEnv3), /Illegal invocation/);
+    assert.throws(() => vm.runInContext('WorkerLocation.prototype.toString.call({})', wEnv3), /Illegal invocation/);
+    assert.equal(vm.runInContext('Function.prototype.toString.call(Object.getOwnPropertyDescriptor(WorkerLocation.prototype, "href").get)', wEnv3), 'function get href() { [native code] }');
+    assert.equal(vm.runInContext('Function.prototype.toString.call(WorkerLocation.prototype.toString)', wEnv3), 'function toString() { [native code] }');
+    assert.equal(vm.runInContext('Function.prototype.toString.call(WorkerGlobalScope.prototype.importScripts)', wEnv3), 'function importScripts() { [native code] }');
+    assert.equal(vm.runInContext('Function.prototype.toString.call(WorkerGlobalScope.prototype.fetch)', wEnv3), 'function fetch() { [native code] }');
+    assert.equal(vm.runInContext('Function.prototype.toString.call(XMLHttpRequest.prototype.open)', wEnv3), 'function open() { [native code] }');
+    assert.equal(vm.runInContext('Function.prototype.toString.call(Request)', wEnv3), 'function Request() { [native code] }');
+    assert.equal(vm.runInContext('Object.prototype.hasOwnProperty.call(self, "fetch")', wEnv3), false, '不应在 self 上新增自有 fetch 属性');
+    assert.equal(vm.runInContext('WebSocket.OPEN', wEnv3), 1);
+    assert.equal(vm.runInContext('EventSource.OPEN', wEnv3), 1);
+
+    vm.runInContext(`
+      importScripts('./chunk.js', '/abs.js', '//cdn.test/x.js', 'https://other.test/y.js');
+      const r = new Request('./req');
+      fetch('./api');
+      fetch('/root');
+      fetch('');
+      fetch('https://other.test/z');
+      fetch(r);
+      fetch();
+      new Request('blob:https://example.com/b');
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', '../data.json');
+      xhr.open('POST', 'https://other.test/p');
+      new WebSocket('/ws');
+      new WebSocket('wss://other.test/ws');
+      new EventSource('./sse');
+      new Worker('./sub.js');
+      new Worker('blob:https://example.com/b2');
+    `, wEnv3);
+    assert.deepEqual(calls.imp.map(a => [...a]), [['https://example.com:8443/app/chunk.js', 'https://example.com:8443/abs.js', 'https://cdn.test/x.js', 'https://other.test/y.js']]);
+    assert.deepEqual(calls.req.map(x => x[0]), ['https://example.com:8443/app/req', 'blob:https://example.com/b']);
+    assert.equal(calls.fetch[0][1], 'https://example.com:8443/app/api');
+    assert.equal(calls.fetch[1][1], 'https://example.com:8443/root');
+    assert.equal(calls.fetch[2][1], 'https://example.com:8443/app/engine.js?backend=unary&session=s1');
+    assert.equal(calls.fetch[3][1], 'https://other.test/z');
+    assert.equal(calls.fetch[4][1].url, 'https://example.com:8443/app/req');
+    assert.equal(calls.fetch[5][0], 0);
+    assert.deepEqual(calls.xhr.map(a => [...a]), [['GET', 'https://example.com:8443/data.json'], ['POST', 'https://other.test/p']]);
+    assert.deepEqual(calls.ws, ['https://example.com:8443/ws', 'wss://other.test/ws']);
+    assert.deepEqual(calls.es, ['https://example.com:8443/app/sse']);
+    assert.deepEqual(calls.worker, ['https://example.com:8443/app/sub.js', 'blob:https://example.com/b2']);
+    assert.throws(() => vm.runInContext('new Request()', wEnv3), /1 argument required/);
+    assert.throws(() => vm.runInContext('new WebSocket()', wEnv3), /1 argument required/);
+    assert.throws(() => vm.runInContext('new XMLHttpRequest().open("GET")', wEnv3), /2 arguments required/);
+
+    // 不传 workerHref（blob/data Worker）不应改写 WorkerLocation 或 fetch
+    const wEnvNoHref = vm.createContext({ console, Intl, BigInt, URL });
+    vm.runInContext(`
+      globalThis.self = globalThis;
+      class WorkerLocation { get href() { return 'blob:https://example.com/orig'; } }
+      globalThis.WorkerLocation = WorkerLocation;
+      globalThis.__origGet = Object.getOwnPropertyDescriptor(WorkerLocation.prototype, 'href').get;
+      globalThis.__origFetch = function fetch() {};
+      globalThis.fetch = globalThis.__origFetch;
+    `, wEnvNoHref);
+    vm.runInContext(workerPatch, wEnvNoHref);
+    assert.equal(vm.runInContext('Object.getOwnPropertyDescriptor(WorkerLocation.prototype, "href").get === __origGet', wEnvNoHref), true);
+    assert.equal(vm.runInContext('fetch === __origFetch', wEnvNoHref), true);
+  }
   console.log('hookWorkers 检查通过');
 }
 
