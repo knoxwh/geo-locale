@@ -46,8 +46,11 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
   Trusted Types allowlist that prevents wrapping its workers, so it is excluded from both content-script
   injection (`exclude_matches`) and the `en-US` `Accept-Language` catch-all rule to avoid frame/worker
   language mismatch. `SharedWorker`, `ServiceWorker`, and nested workers are not patched. Wrapped native
-  methods (`Date`, `Intl`, DOM insertion hooks, etc.) include the extension script URL in `Error.stack` if
-  they throw.
+  methods strip extension and worker-patch frames from `Error.stack` when they throw (without
+  re-dispatching `ErrorEvent`); scrubbing is skipped if a custom `Error.prepareStackTrace` is present,
+  stacks deeper than V8's default 10-frame limit lose up to 3 frames, `data:` worker user frames still
+  contain the rewritten `data:` URL, and browser-level console attribution (e.g. a page writing a raw
+  string to `innerHTML` under Trusted Types) can still point at the extension wrapper.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays
   visible at 16px. Hover for host, matched rule and timezone.

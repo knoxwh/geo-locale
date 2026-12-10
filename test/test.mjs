@@ -114,6 +114,36 @@ assert.equal(nyEn('new Temporal.Instant().toLocaleString()'), '["en-US","America
 assert.equal(nyEn('new Temporal.Instant().toLocaleString(undefined, { timeZone: "UTC" })'), '["en-US","UTC"]');
 assert.equal(nyEn('new Temporal.Duration().toLocaleString()'), '["en-US",null]');
 assert.equal(nyEn('Function.prototype.toString.call(Temporal.Instant.prototype.toLocaleString)'), 'function toLocaleString() { [native code] }');
+// Error.stack 清理与 Error.prepareStackTrace 透传（含属性顺序与冻结属性）
+{
+  const c = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' }, Intl, BigInt });
+  vm.runInContext(read('src/geo-locale.js'), c, { filename: 'chrome-extension://test-ext-id/src/geo-locale.js' });
+  vm.runInContext(`__GEO_LOCALE_TEST__.patchRealm(globalThis, 'America/New_York', { sources: new WeakMap(), realms: new WeakSet(), extOrigin: 'chrome-extension://test-ext-id' }, ['en-US', 'en'])`, c);
+  const dtStack = vm.runInContext('try { Date.prototype.toString.call(Object.create(null)); "" } catch (e) { e.stack }', c);
+  assert.equal(dtStack.includes('chrome-extension://test-ext-id'), false, 'Date.prototype.toString 抛错栈不应含扩展地址');
+  const pstRes = vm.runInContext(`(() => {
+    Error.prepareStackTrace = () => 'CUSTOM';
+    Error.__afterPst = 1;
+    const keysBefore = Object.getOwnPropertyNames(Error).join(',');
+    let strStack = '';
+    try { Date.prototype.toString.call(Object.create(null)); } catch (e) { strStack = e.stack; }
+    Error.prepareStackTrace = (_, sites) => ['ARR', Array.isArray(sites), sites.length > 0];
+    let arrStack = null;
+    try { Date.prototype.toString.call(Object.create(null)); } catch (e) { arrStack = e.stack; }
+    const keysAfter = Object.getOwnPropertyNames(Error).join(',');
+    delete Error.prepareStackTrace;
+    delete Error.__afterPst;
+    return { strStack, arrOk: Array.isArray(arrStack) && arrStack[0] === 'ARR' && arrStack[1] && arrStack[2], sameOrder: keysBefore === keysAfter };
+  })()`, c);
+  assert.deepEqual({ ...pstRes }, { strStack: 'CUSTOM', arrOk: true, sameOrder: true });
+  const frozenPst = vm.runInContext(`(() => {
+    Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'FROZEN_CUSTOM', writable: false, configurable: false });
+    let stack = '';
+    try { Date.prototype.toString.call(Object.create(null)); } catch (e) { stack = e.stack; }
+    return stack;
+  })()`, c);
+  assert.equal(frozenPst, 'FROZEN_CUSTOM');
+}
 console.log('语言补丁检查通过');
 
 // 整体安装（不带 noInstall）：用「系统是中文」的 navigator 模拟，SPOOF 要同时得到美国时区和 en-US，DIRECT 只改语言
@@ -748,16 +778,37 @@ console.log('时区补丁检查通过');
     assert.equal(ctx.Worker !== NativeWorker, expectHook, `${host} Worker hook 状态不符`);
   }
 
-  // 6) 生成的 Worker 补丁源码在独立 Worker 环境可执行并同时伪装时区与语言
-  const workerPatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en']);
+  // 6) 生成的 Worker 补丁源码在独立 Worker 环境可执行、同时伪装时区与语言，且抛错栈剔除补丁帧（拼接模式与整脚本包装模式）
+  const workerPatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en'], false);
   const wEnv = vm.createContext({ console, Intl, BigInt });
   vm.runInContext(`globalThis.self = globalThis; globalThis.WorkerNavigator = class WorkerNavigator {
     get language() { return 'zh-CN'; } get languages() { return ['zh-CN']; }
   }; var navigator = new WorkerNavigator();`, wEnv);
-  vm.runInContext(workerPatch, wEnv);
+  const concatStack = vm.runInContext(
+    workerPatch + 'function userFn() { try { Date.prototype.toString.call({}); } catch (e) { return e.stack; } }\nuserFn();',
+    wEnv,
+    { filename: 'blob:https://example.com/concat-1' },
+  );
   assert.equal(vm.runInContext('navigator.language', wEnv), 'en-US');
   assert.equal(vm.runInContext('navigator.languages.join()', wEnv), 'en-US,en');
   assert.equal(vm.runInContext('Intl.DateTimeFormat().resolvedOptions().timeZone', wEnv), 'America/New_York');
+  const concatFrames = concatStack.split('\n').filter(l => /^\s+at\s/.test(l));
+  assert.equal(concatFrames[0], '    at Object.getTime (<anonymous>)', 'concat 模式栈顶应为原生内置帧');
+  assert.match(concatFrames[1], /at userFn \(blob:https:\/\/example\.com\/concat-1:/, 'concat 模式紧接其后应直接是用户函数，不含补丁包装帧');
+  assert.equal(concatFrames.some(l => /\bpatchRealm\b/.test(l)), false, 'concat 模式不应泄漏补丁帧');
+
+  const loaderPatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en'], true);
+  const wEnv2 = vm.createContext({
+    console, Intl, BigInt,
+    importScripts: (u) => {
+      vm.runInContext('function extUser() { try { Date.prototype.toString.call({}); } catch (e) { globalThis.__st = e.stack; } }\nextUser();', wEnv2, { filename: u });
+    },
+  });
+  vm.runInContext('globalThis.self = globalThis;', wEnv2);
+  vm.runInContext(loaderPatch + 'importScripts("https://example.com/w.js");\n', wEnv2, { filename: 'blob:https://example.com/loader-1' });
+  const loaderStack = vm.runInContext('globalThis.__st', wEnv2);
+  assert.equal(loaderStack.includes('blob:https://example.com/loader-1'), false, '整脚本包装模式不应残留外层 blob 包装帧');
+  assert.match(loaderStack, /at extUser \(https:\/\/example\.com\/w\.js:/, '整脚本包装模式应保留用户脚本帧');
   console.log('hookWorkers 检查通过');
 }
 
