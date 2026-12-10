@@ -79,6 +79,12 @@ node test/test.mjs           # rule and language checks + ruleset in sync
 
 and click the reload button of the extension in `chrome://extensions`.
 
+`node test/e2e-ab.mjs` (optional; Node 22+ and a local Chrome, path via the `CHROME` env var) loads the
+extension into a throwaway headless Chrome profile and compares a set of local test pages against native
+Chrome running in the target time zone / language. It only talks to 127.0.0.1 (`--no-proxy-server` and
+`--host-resolver-rules`), needs no npm packages, and expects `node scripts/gen-rules.mjs` to have been run.
+Add `--perf` for timings, `--verbose` for full lists.
+
 ## Updating the CN domain list
 
 ```sh

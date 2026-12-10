@@ -60,6 +60,11 @@ node test/test.mjs           # 规则和语言检查 + 请求头规则是否同�
 
 再到 `chrome://extensions` 点一下本扩展的刷新按钮。
 
+`node test/e2e-ab.mjs`（可选；需要 Node 22+ 和本机 Chrome，可用环境变量 `CHROME` 指定路径）会用临时的无头 Chrome
+配置加载本扩展，把一组本地测试页的结果和「系统本身就在目标时区 / 语言」的原生 Chrome 逐项对比。只访问 127.0.0.1
+（`--no-proxy-server` + `--host-resolver-rules`），不需要 npm 包，运行前要先跑过 `node scripts/gen-rules.mjs`。
+加 `--perf` 输出耗时，`--verbose` 输出完整列表。
+
 ## 更新国内域名表
 
 ```sh
