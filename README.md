@@ -19,7 +19,7 @@ Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake T
 
 - `src/geo-locale.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
   frames, so it patches the page's real `Date` / `Intl` / `navigator`. Same-origin iframes and
-  SPOOF sites' same-origin / `blob:` dedicated workers (`PATCH_WORKERS`) are patched too. Known limits
+  SPOOF sites' same-origin / `blob:` / `data:` dedicated workers (`PATCH_WORKERS`) are patched too. Known limits
   are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
   by `GEOSITE,cn`. It loads right before the main script; the script takes it and deletes the global.

@@ -16,7 +16,7 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/geo-loca
 ## 原理
 
 - `src/geo-locale.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有 frame 里运行，
-  改的是页面真正的 `Date` / `Intl` / `navigator`。同源 iframe 和 SPOOF 站点的同源 / `blob:` 专用 Worker
+  改的是页面真正的 `Date` / `Intl` / `navigator`。同源 iframe 和 SPOOF 站点的同源 / `blob:` / `data:` 专用 Worker
   （`PATCH_WORKERS`）也会补丁。已知限制见文件末尾。
 - `src/cn-domains.js` 是打包进扩展的国内域名表（Loyalsoldier `direct.txt`，约 11 万条），供 `GEOSITE,cn` 使用。
   它紧挨着主脚本之前加载，主脚本取走后删掉这个全局变量。

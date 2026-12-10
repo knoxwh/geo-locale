@@ -1120,16 +1120,70 @@
   }
 
   // Worker 包装能力位掩码（与 src/background.js 保持一致）：
-  // 1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；4 = 允许内部加载 blob: 脚本
+  // 1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；
+  // 4 = 允许内部加载 blob: 脚本；8 = 允许创建 data: Worker（data: 原协议拼接）
   const CAP_BLOB_CONCAT = 1;
   const CAP_SAME_ORIGIN = 2;
   const CAP_BLOB_IMPORT = 4;
-  const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT;
+  const CAP_DATA_URL = 8;
+  const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT | CAP_DATA_URL;
+  const MAX_DATA_URL = 2000000;
   const CSP_REQ = 'v8m2qk7r.cq';
   const CSP_PING = 'v8m2qk7r.cp';
   const CSP_RES = 'v8m2qk7r.cr';
 
-  /** 检查 <meta http-equiv="Content-Security-Policy"> 允许的 Worker 包装能力位掩码 0..7 */
+  /** 将 data: JS Worker URL 拼上补丁后保持原 JS MIME 与 data: 协议返回（支持普通与 base64；非 UTF-8 字符集、超 2 MiB 或非 JS MIME 返回 null） */
+  function composeDataWorkerUrl(href, patchSource, URLCtor, atobFn) {
+    const comma = href.indexOf(',');
+    if (comma === -1) return null;
+    const meta = href.slice(5, comma);
+    const parts = meta.split(';');
+    const mime = parts[0].trim().toLowerCase();
+    if (!/^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(mime)) return null;
+    const isBase64 = parts.length > 1 && /^\s*base64\s*$/i.test(parts[parts.length - 1]);
+    const params = parts.slice(1, isBase64 ? -1 : parts.length);
+    let hasUtf8 = false;
+    for (const raw of params) {
+      const p = raw.trim();
+      if (!p) continue;
+      const cm = p.match(/^charset\s*=\s*"?([^"\s;]+)"?$/i);
+      if (cm) {
+        const cs = cm[1].toLowerCase();
+        if (cs !== 'utf-8' && cs !== 'utf8' && cs !== 'us-ascii' && cs !== 'ascii') return null;
+        if (cs === 'utf-8' || cs === 'utf8') hasUtf8 = true;
+      }
+    }
+    let body = href.slice(comma + 1);
+    let result = 'data:' + mime + (hasUtf8 ? ';charset=utf-8' : '') + ',' + encodeURIComponent(patchSource + '\n');
+    if (!isBase64) {
+      result += body;
+    } else {
+      if (typeof atobFn !== 'function') return null;
+      const hash = body.indexOf('#');
+      if (hash !== -1) body = body.slice(0, hash);
+      body = body.replace(/%([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      let bytes;
+      try { bytes = atobFn(body); } catch (e) { return null; }
+      const HEX = '0123456789ABCDEF';
+      const chunks = [];
+      let chunk = '';
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes.charCodeAt(i);
+        if (c < 0x21 || c === 0x23 || c === 0x25 || c >= 0x7f) {
+          chunk += '%' + HEX.charAt(c >> 4) + HEX.charAt(c & 15);
+        } else {
+          chunk += bytes.charAt(i);
+        }
+        if (chunk.length >= 8192) { chunks.push(chunk); chunk = ''; }
+      }
+      chunks.push(chunk);
+      result += chunks.join('');
+    }
+    try { return new URLCtor(result).href.length > MAX_DATA_URL ? null : result; }
+    catch (e) { return null; }
+  }
+
+  /** 检查 <meta http-equiv="Content-Security-Policy"> 允许的 Worker 包装能力位掩码 0..15 */
   function metaCspCaps(doc) {
     let caps = CAP_ALL;
     try {
@@ -1148,7 +1202,11 @@
           }
           if ('require-trusted-types-for' in dirs) return 0;
           const workerEff = dirs['worker-src'] ?? dirs['child-src'] ?? dirs['script-src'] ?? dirs['default-src'];
-          if (workerEff !== undefined && !/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) return 0;
+          if (workerEff !== undefined) {
+            if (!/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) caps &= ~(CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT);
+            if (!/(?:^|\s)data:(?:\s|$)/i.test(workerEff)) caps &= ~CAP_DATA_URL;
+          }
+          if (!caps) return 0;
           const scriptEff = dirs['script-src-elem'] ?? dirs['script-src'] ?? dirs['default-src'];
           if (scriptEff !== undefined) {
             if (!/(?:^|\s)(?:'self'|'strict-dynamic'|\*)(?:\s|$)/i.test(scriptEff)) caps &= ~CAP_SAME_ORIGIN;
@@ -1162,8 +1220,8 @@
 
   /** 通过 status.js 向后台查询 webRequest 预检好的 Worker CSP 能力，不主动触发任何页面 CSP / Trusted Types 报错 */
   function requestWorkerCsp(win) {
-    // 收到后台响应前（或 SW 缓存未经过 webRequest）只保留不依赖 script-src 的 classic blob 直接拼接
-    const state = { caps: CAP_BLOB_CONCAT, doc: win.document || null };
+    // 收到后台响应前（或 SW 缓存未经过 webRequest）只保留不依赖 script-src 且保持原协议的 blob/data 直接拼接
+    const state = { caps: CAP_BLOB_CONCAT | CAP_DATA_URL, doc: win.document || null };
     try {
       const doc = win.document;
       const NativeCustomEvent = win.CustomEvent;
@@ -1171,7 +1229,7 @@
         return state;
       }
       doc.addEventListener(CSP_RES, (e) => {
-        if (e && typeof e.detail === 'string' && /^[0-7]$/.test(e.detail)) state.caps = Number(e.detail);
+        if (e && typeof e.detail === 'string' && /^(?:[0-9]|1[0-5])$/.test(e.detail)) state.caps = Number(e.detail);
       }, { once: true });
       // 先主动问一次：若 status.js 已先运行会 preventDefault() 并去查后台；否则等 status.js 发 CSP_PING 再回一声
       if (doc.dispatchEvent(new NativeCustomEvent(CSP_REQ, { cancelable: true }))) {
@@ -1194,6 +1252,7 @@
     const origCreate = URLCtor.createObjectURL;
     const origRevoke = URLCtor.revokeObjectURL;
     const origSetTimeout = win.setTimeout;
+    const origAtob = win.atob;
     if (typeof origCreate !== 'function' || typeof origRevoke !== 'function') return blobState || null;
     const foreign = win.Function.prototype !== Function.prototype;
     const BlobCtor = win.Blob;
@@ -1204,7 +1263,7 @@
     const initOrigin = getOrigin();
     const state = blobState || (initOrigin && initOrigin !== 'null'
       ? requestWorkerCsp(win)
-      : { caps: CAP_BLOB_CONCAT, doc: win.document || null });
+      : { caps: CAP_BLOB_CONCAT | CAP_DATA_URL, doc: win.document || null });
 
     // 记录页面创建的 JS Blob（上限 64 条，revoke 时同步删），classic blob: Worker 可直接拼接 [patch, origBlob]
     // 避开 worker-src blob: + script-src 'self' 时 importScripts(blob:) 被 script-src 拦住的问题
@@ -1268,47 +1327,56 @@
       let blobUrl = null;
       try {
         const abs = new URLCtor(`${scriptURL}`, win.document.baseURI);
-        const isBlob = abs.protocol === 'blob:';
-        const isModule = !!(options && options.type === 'module');
-        const origBlob = isBlob && !isModule ? trackedBlobs.get(abs.href) : null;
-        const winOrigin = getOrigin();
-        const isSameOrigin = !isBlob && !!winOrigin && winOrigin !== 'null' && abs.origin === winOrigin;
         let caps = state.caps;
         if (caps) caps &= metaCspCaps(win.document);
         if (caps && state.doc && state.doc !== win.document) caps &= metaCspCaps(state.doc);
-        const canWrap = origBlob
-          ? (caps & CAP_BLOB_CONCAT) !== 0
-          : isBlob
-            ? (caps & (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)) === (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)
-            : isSameOrigin && (caps & (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN)) === (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN);
-        if (canWrap) {
-          const patchSource = typeof getPatchSource === 'function' ? getPatchSource() : getPatchSource;
-          let parts;
-          if (origBlob) {
-            parts = [patchSource, origBlob];
-          } else {
-            // module worker 用 await import() 会异步挂起，先暂存期间到达的 message 事件，加载完再重放
-            const loader = isModule
-              ? 'const __q=[],__c=e=>{e.stopImmediatePropagation();__q.push(e);};self.addEventListener("message",__c);'
-                + 'try{await import(' + JSON.stringify(abs.href) + ');}finally{self.removeEventListener("message",__c);'
-                + 'for(const e of __q)self.dispatchEvent(new MessageEvent("message",{data:e.data,origin:e.origin,lastEventId:e.lastEventId,source:e.source,ports:[...e.ports]}));}\n'
-              : 'importScripts(' + JSON.stringify(abs.href) + ');\n';
-            parts = [patchSource + loader];
+        if (abs.protocol === 'data:') {
+          if ((caps & CAP_DATA_URL) !== 0) {
+            const patchSource = typeof getPatchSource === 'function' ? getPatchSource() : getPatchSource;
+            const atobFn = typeof origAtob === 'function' ? (s) => Reflect.apply(origAtob, win, [s]) : null;
+            const dataUrl = composeDataWorkerUrl(abs.href, patchSource, URLCtor, atobFn);
+            if (dataUrl) return Reflect.construct(RealWorker, [dataUrl, options], new.target);
           }
-          blobUrl = origCreate.call(URLCtor, new BlobCtor(parts, { type: 'text/javascript' }));
-          const w = Reflect.construct(RealWorker, [blobUrl, options], new.target);
-          if (typeof origSetTimeout === 'function') {
-            if (isBlob && !origBlob && !deferredRevokes.has(abs.href)) {
-              deferredRevokes.set(abs.href, false);
-              origSetTimeout.call(win, () => {
-                const shouldRevoke = deferredRevokes.get(abs.href);
-                deferredRevokes.delete(abs.href);
-                if (shouldRevoke) origRevoke.call(URLCtor, abs.href);
-              }, 30000);
+        } else {
+          const isBlob = abs.protocol === 'blob:';
+          const isModule = !!(options && options.type === 'module');
+          const origBlob = isBlob && !isModule ? trackedBlobs.get(abs.href) : null;
+          const winOrigin = getOrigin();
+          const isSameOrigin = !isBlob && !!winOrigin && winOrigin !== 'null' && abs.origin === winOrigin;
+          const canWrap = origBlob
+            ? (caps & CAP_BLOB_CONCAT) !== 0
+            : isBlob
+              ? (caps & (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)) === (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)
+              : isSameOrigin && (caps & (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN)) === (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN);
+          if (canWrap) {
+            const patchSource = typeof getPatchSource === 'function' ? getPatchSource() : getPatchSource;
+            let parts;
+            if (origBlob) {
+              parts = [patchSource, origBlob];
+            } else {
+              // module worker 用 await import() 会异步挂起，先暂存期间到达的 message 事件，加载完再重放
+              const loader = isModule
+                ? 'const __q=[],__c=e=>{e.stopImmediatePropagation();__q.push(e);};self.addEventListener("message",__c);'
+                  + 'try{await import(' + JSON.stringify(abs.href) + ');}finally{self.removeEventListener("message",__c);'
+                  + 'for(const e of __q)self.dispatchEvent(new MessageEvent("message",{data:e.data,origin:e.origin,lastEventId:e.lastEventId,source:e.source,ports:[...e.ports]}));}\n'
+                : 'importScripts(' + JSON.stringify(abs.href) + ');\n';
+              parts = [patchSource + loader];
             }
-            origSetTimeout.call(win, () => origRevoke.call(URLCtor, blobUrl), 30000);
+            blobUrl = origCreate.call(URLCtor, new BlobCtor(parts, { type: 'text/javascript' }));
+            const w = Reflect.construct(RealWorker, [blobUrl, options], new.target);
+            if (typeof origSetTimeout === 'function') {
+              if (isBlob && !origBlob && !deferredRevokes.has(abs.href)) {
+                deferredRevokes.set(abs.href, false);
+                origSetTimeout.call(win, () => {
+                  const shouldRevoke = deferredRevokes.get(abs.href);
+                  deferredRevokes.delete(abs.href);
+                  if (shouldRevoke) origRevoke.call(URLCtor, abs.href);
+                }, 30000);
+              }
+              origSetTimeout.call(win, () => origRevoke.call(URLCtor, blobUrl), 30000);
+            }
+            return w;
           }
-          return w;
         }
       } catch (e) {
         if (blobUrl) try { origRevoke.call(URLCtor, blobUrl); } catch (_) { /* 忽略 */ }
@@ -1347,7 +1415,7 @@
   if (isTest) {
     Object.assign(__GEO_LOCALE_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
-      metaCspCaps, buildStatusLabel, installStatusResponder,
+      metaCspCaps, composeDataWorkerUrl, buildStatusLabel, installStatusResponder,
       buildWorkerPatchSource: (tz, langs) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)),
     });
     if (__GEO_LOCALE_TEST__.noInstall) return;
@@ -1454,13 +1522,16 @@
   // 已知限制
   // ======================================================================
   // 1. Worker / SharedWorker / ServiceWorker：
-  //    PATCH_WORKERS = true（默认）时，在 SPOOF 站点会把同源及 blob: 的专用 Worker 用 Blob 包一层
-  //    （先跑补丁再加载原脚本），使 Worker 里的时区与语言和页面一致；国内/内网 DIRECT 站点不包装。
+  //    PATCH_WORKERS = true（默认）时，在 SPOOF 站点会把同源及 blob: 的专用 Worker 用 Blob 包一层，
+  //    data: 专用 Worker 保持 data: 协议拼接补丁（超 Chrome ~2 MiB URL 上限时回退原生），
+  //    使 Worker 里的时区与语言和页面一致；国内/内网 DIRECT 站点不包装。
   //    后台通过 webRequest 只读预检响应头里的 CSP / Trusted Types，页面内同步校验 <meta> CSP，
   //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；离线 Service Worker 缓存等未经过 webRequest
   //    的页面会保守跳过同源 Worker 包装。
-  //    副作用：被包装后 worker 内的 self.location 会变成 blob: 地址，classic blob: Worker 开头的 "use strict"
-  //    会失效，classic 同源 Worker 里依赖相对路径 importScripts 的站点可能失败（可在顶部设为 false 关闭）。
+  //    副作用：被包装后同源 / blob: worker 内的 self.location 会变成 blob: 地址，data: worker 的 self.location.href 会包含拼接的
+  //    补丁源码（保留原 JS MIME 与 utf-8，去掉 ;base64 等参数；非 UTF-8 字符集回退原生），classic blob:/data: Worker 开头的
+  //    "use strict" 会失效，data: module Worker 若有静态外链 import 会在顶层补丁之前执行，classic 同源 Worker 里依赖相对路径
+  //    importScripts 的站点可能失败（可在顶部设为 false 关闭）。
   //    SharedWorker 和 ServiceWorker（脚本由浏览器按注册地址加载）不处理；
   //    Worker 里再创建的嵌套 Worker 也不处理。
   // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame

@@ -15,11 +15,14 @@ const ignoreClosedTab = (op) => (err) => {
   console.warn(`[Geo Locale] ${op} 失败:`, err);
 };
 
-// Worker 包装能力位掩码：1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；4 = 允许内部加载 blob: 脚本
+// Worker 包装能力位掩码：
+// 1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；
+// 4 = 允许内部加载 blob: 脚本；8 = 允许创建 data: Worker（data: 原协议拼接）
 const CAP_BLOB_CONCAT = 1;
 const CAP_SAME_ORIGIN = 2;
 const CAP_BLOB_IMPORT = 4;
-const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT;
+const CAP_DATA_URL = 8;
+const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT | CAP_DATA_URL;
 
 const stripHash = (u) => {
   if (typeof u !== 'string') return '';
@@ -52,7 +55,7 @@ function sourceAllowsHost(tokens, urlObj) {
   return false;
 }
 
-/** 解析一组强制生效的 Content-Security-Policy 头值，返回能力位掩码 0..7 */
+/** 解析一组强制生效的 Content-Security-Policy 头值，返回能力位掩码 0..15 */
 function analyzeWorkerCsp(cspValues, pageUrl) {
   let caps = CAP_ALL;
   if (!cspValues || !cspValues.length) return caps;
@@ -72,7 +75,11 @@ function analyzeWorkerCsp(cspValues, pageUrl) {
       // 启用 Trusted Types 时不能传普通字符串给 new Worker()，直接放弃包装
       if ('require-trusted-types-for' in dirs) return 0;
       const workerEff = dirs['worker-src'] ?? dirs['child-src'] ?? dirs['script-src'] ?? dirs['default-src'];
-      if (workerEff !== undefined && !/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) return 0;
+      if (workerEff !== undefined) {
+        if (!/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) caps &= ~(CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT);
+        if (!/(?:^|\s)data:(?:\s|$)/i.test(workerEff)) caps &= ~CAP_DATA_URL;
+      }
+      if (!caps) return 0;
       const scriptEff = dirs['script-src-elem'] ?? dirs['script-src'] ?? dirs['default-src'];
       if (scriptEff !== undefined) {
         const tokens = scriptEff.trim() ? scriptEff.trim().split(/\s+/) : [];
@@ -86,7 +93,7 @@ function analyzeWorkerCsp(cspValues, pageUrl) {
   return caps;
 }
 
-const frameCsp = new Map(); // `${tabId}:${frameId}:${baseUrl}` -> caps (0..7)
+const frameCsp = new Map(); // `${tabId}:${frameId}:${baseUrl}` -> caps (0..15)
 const MAX_FRAME_CSP = 512;
 
 if (typeof chrome !== 'undefined' && chrome.webRequest && chrome.webRequest.onResponseStarted) {

@@ -285,7 +285,7 @@ console.log('时区补丁检查通过');
   topCtx.__GEO_LOCALE_TEST__.patchRealm(topWin, 'America/New_York', shared, ['en-US', 'en']);
   const origBlankWorker = blankWin.Worker;
   const parentMetas = [];
-  const parentBlobState = { caps: 7, doc: { querySelectorAll: () => parentMetas.map(c => ({ getAttribute: () => c })) } };
+  const parentBlobState = { caps: 15, doc: { querySelectorAll: () => parentMetas.map(c => ({ getAttribute: () => c })) } };
   topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, ['en-US', 'en'], () => '/*P*/\n', parentBlobState);
   const iframe = new topWin.HTMLIFrameElement();
   const origBlankDate = blankWin.Date;
@@ -510,7 +510,7 @@ console.log('时区补丁检查通过');
       },
     };
     const wCtx = vm.createContext({
-      console, URL: MockURL, Blob: MockBlob, Worker: MockWorker, CustomEvent: MockCustomEvent,
+      console, URL: MockURL, Blob: MockBlob, Worker: MockWorker, CustomEvent: MockCustomEvent, atob,
       origin, location: { origin }, document: doc,
       trustedTypes: { isScriptURL: (v) => !!(v && v.__tt), defaultPolicy: null },
       setTimeout: (fn) => { timers.push(fn); return timers.length; },
@@ -525,14 +525,14 @@ console.log('时区补丁检查通过');
     };
   };
 
-  // 1) 未收到后台 CSP 前安全关闭同源、允许 blob；收到 caps=7 后同源/blob/module 均正常；TrustedScriptURL 直接放行
+  // 1) 未收到后台 CSP 前安全关闭同源、允许 blob/data 直接拼接（9）；收到 caps=15 后同源/blob/module/data 均正常；TrustedScriptURL 直接放行
   {
     const h = makeHarness();
     let patchBuilds = 0;
     const state = T.hookWorkers(h.win, h.shared, () => { patchBuilds++; return '/*PATCH*/\n'; });
     assert.equal(patchBuilds, 0, '安装 hookWorkers 时不应提前生成补丁源码');
     assert.equal(h.constructed.length, 0, '不应启动任何探测 Worker');
-    assert.equal(state.caps, 1, '收到后台响应前默认只放行 classic blob 直接拼接（1）');
+    assert.equal(state.caps, 9, '收到后台响应前默认只放行 classic blob 与 data 直接拼接（9）');
     assert.equal(h.docEvents.some(e => e.type === 'v8m2qk7r.cq'), true, '应向 status.js 发起 CSP 查询');
     assert.equal(h.win.Function.prototype.toString.call(h.win.Worker), 'function Worker() { [native code] }');
     assert.equal(h.win.Function.prototype.toString.call(h.win.URL.createObjectURL), 'function createObjectURL() { [native code] }');
@@ -567,9 +567,16 @@ console.log('时区补丁检查通过');
     h.revoked.length = 0;
     h.timers.length = 0;
 
-    // 后台回传 caps=7（全允许）
-    h.sendCsp(7);
-    assert.equal(state.caps, 7);
+    // 后台回传 caps=15（全允许）
+    h.sendCsp(15);
+    assert.equal(state.caps, 15);
+
+    // data: Worker 保持原 JS MIME 与 data: 协议（普通与 base64）
+    new h.win.Worker('data:text/javascript,postMessage(1)');
+    assert.equal(h.constructed.at(-1).url, 'data:text/javascript,' + encodeURIComponent('/*PATCH*/\n\n') + 'postMessage(1)');
+    new h.win.Worker('data:text/javascript;base64,' + Buffer.from('postMessage("ok")').toString('base64'));
+    assert.equal(h.constructed.at(-1).url.startsWith('data:text/javascript,'), true);
+    assert.equal(decodeURIComponent(h.constructed.at(-1).url.slice('data:text/javascript,'.length)), '/*PATCH*/\n\npostMessage("ok")');
 
     // 跨域 Worker 直接放行
     const buildsBeforeCross = patchBuilds;
@@ -668,22 +675,50 @@ console.log('时区补丁检查通过');
   {
     const h = makeHarness();
     const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
-    h.sendCsp(''); // 后台返回 null（SW 缓存等）：保持安全默认 1，且一次性监听被清理
-    assert.equal(state.caps, 1, '空 CSP_RES 不应误转成 0');
+    h.sendCsp(8); // worker-src data:（禁用 blob: 但允许 data:）：仅 data: Worker 补丁
+    assert.equal(state.caps, 8);
+    new h.win.Worker('/same.js');
+    assert.equal(h.constructed.at(-1).url, '/same.js');
+    new h.win.Worker('data:text/javascript,postMessage(8)');
+    assert.equal(h.constructed.at(-1).url, 'data:text/javascript,' + encodeURIComponent('/*P*/\n\n') + 'postMessage(8)');
+    new h.win.Worker('data:text/javascript,export {};', { type: 'module' });
+    assert.equal(h.constructed.at(-1).url, 'data:text/javascript,' + encodeURIComponent('/*P*/\n\n') + 'export {};');
+    assert.deepEqual(h.constructed.at(-1).opts, { type: 'module' });
+  }
+  {
+    const h = makeHarness();
+    const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
+    h.sendCsp(''); // 后台返回 null（SW 缓存等）：保持安全默认 9，且一次性监听被清理
+    assert.equal(state.caps, 9, '空 CSP_RES 不应误转成 0');
     assert.equal((h.listeners.get('v8m2qk7r.cr') || []).length, 0, '收到空 CSP_RES 后应清理一次性监听');
   }
   {
     const h = makeHarness({ origin: 'null' });
     const state = T.hookWorkers(h.win, h.shared, () => '/*P*/\n');
-    assert.equal(state.caps, 1);
+    assert.equal(state.caps, 9);
     assert.equal(h.docEvents.length, 0, '不透明源不应发起 CSP 查询');
   }
 
-  // 3) metaCspCaps 判定（含逗号分隔多策略）
+  // 2.5) composeDataWorkerUrl 边界：非 JS MIME、非 UTF-8 charset、无效 base64、超 2 MiB 均返回 null；保留原 MIME、charset=utf-8 与 #fragment
+  assert.equal(T.composeDataWorkerUrl('data:text/plain,abc', '/*P*/', URL, atob), null);
+  assert.equal(T.composeDataWorkerUrl('data:text/javascript;charset=iso-8859-1,%E9', '/*P*/', URL, atob), null);
+  assert.equal(T.composeDataWorkerUrl('data:text/javascript;base64,!!!', '/*P*/', URL, atob), null);
+  assert.equal(T.composeDataWorkerUrl('data:text/javascript,' + 'a'.repeat(2000001), '/*P*/', URL, atob), null);
+  const b64u = T.composeDataWorkerUrl('data:application/javascript;base64,' + Buffer.from('const x="中#%";').toString('base64') + '#frag', '/*P*/', URL, atob);
+  assert.ok(b64u.startsWith('data:application/javascript,'));
+  assert.equal(decodeURIComponent(b64u.slice('data:application/javascript,'.length)), '/*P*/\nconst x="中#%";');
+  const plainHash = T.composeDataWorkerUrl('data:text/javascript;charset=utf-8,postMessage(1)#frag', '/*P*/', URL, atob);
+  assert.equal(plainHash, 'data:text/javascript;charset=utf-8,' + encodeURIComponent('/*P*/\n') + 'postMessage(1)#frag');
+  const b64Utf8 = T.composeDataWorkerUrl('data:text/javascript;charset=utf-8;base64,' + Buffer.from('postMessage(2)').toString('base64'), '/*P*/', URL, atob);
+  assert.equal(b64Utf8, 'data:text/javascript;charset=utf-8,' + encodeURIComponent('/*P*/\n') + 'postMessage(2)');
+
+  // 3) metaCspCaps 判定（含逗号分隔多策略与 data: 位掩码）
   const docWith = (...contents) => ({ querySelectorAll: () => contents.map(c => ({ getAttribute: () => c })) });
-  assert.equal(T.metaCspCaps(docWith()), 7);
-  assert.equal(T.metaCspCaps(docWith('upgrade-insecure-requests')), 7);
+  assert.equal(T.metaCspCaps(docWith()), 15);
+  assert.equal(T.metaCspCaps(docWith('upgrade-insecure-requests')), 15);
   assert.equal(T.metaCspCaps(docWith("default-src 'self'; worker-src 'self' blob:")), 3);
+  assert.equal(T.metaCspCaps(docWith("default-src 'self'; worker-src 'self' blob: data:")), 11);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' data:")), 8);
   assert.equal(T.metaCspCaps(docWith("worker-src 'self'")), 0);
   assert.equal(T.metaCspCaps(docWith("script-src 'self' https://notblob.example")), 0);
   assert.equal(T.metaCspCaps(docWith("default-src 'self'")), 0);
@@ -692,6 +727,7 @@ console.log('时区补丁检查通过');
   assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src https://cdn.example")), 1);
   assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src blob:")), 5);
   assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob:; script-src 'nonce-a' 'strict-dynamic'")), 7);
+  assert.equal(T.metaCspCaps(docWith("worker-src 'self' blob: data:; script-src 'nonce-a' 'strict-dynamic'")), 15);
   assert.equal(T.metaCspCaps(docWith("require-trusted-types-for 'script'")), 0);
 
   // 4) 入口验证：DIRECT 站点不 hook Worker，SPOOF 站点会 hook Worker
@@ -912,8 +948,10 @@ console.log('时区补丁检查通过');
     ['https://example.com./', [['Content-Security-Policy', "worker-src 'self' blob:; script-src *."]], 1],
     ['https://example.com/sub', [['Content-Security-Policy', "worker-src 'self' blob:; script-src https://example.com/assets/"]], 1],
     ['https://cursor.sh/login', [['Content-Security-Policy', "worker-src 'self' blob:; script-src 'nonce-a' 'strict-dynamic'"]], 7],
-    ['https://cursor.sh/ro', [['Content-Security-Policy-Report-Only', "worker-src 'self'"]], 7],
-    ['https://cursor.sh/none', [], 7],
+    ['https://cursor.sh/data-only', [['Content-Security-Policy', "worker-src 'self' data:"]], 8],
+    ['https://cursor.sh/blob-data', [['Content-Security-Policy', "worker-src 'self' blob: data:; script-src 'self'"]], 11],
+    ['https://cursor.sh/ro', [['Content-Security-Policy-Report-Only', "worker-src 'self'"]], 15],
+    ['https://cursor.sh/none', [], 15],
   ];
   for (let i = 0; i < cspCases.length; i++) {
     const [u, hdrs, exp] = cspCases[i];
