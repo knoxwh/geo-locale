@@ -1,13 +1,9 @@
 /*
  * ========================= 使用说明 =========================
- * 1. 是否伪装由页面 location.hostname 在运行时按 RULES 判断。
- *    HTTP 请求头 Accept-Language 在页面脚本之外，由 declarativeNetRequest 静态规则 rules/accept-language.json 改：
- *    scripts/gen-rules.mjs 从 DIRECT 规则和国内域名表生成它，改了 RULES 要重新运行（node test/test.mjs 会检查两者是否一致）。
- *    它只能按请求域名匹配：请求域名命中 DIRECT 规则的发 zh-CN，其余带点、顶级域是字母的域名发 en-US；
- *    IP 地址和单标签主机名不改请求头，所以 IP-CIDR 与单标签的 DIRECT 站点只改页面里的语言。
- *    DOMAIN-KEYWORD、DOMAIN-REGEX 命中的普通域名，请求头会是 en-US，只有页面里的语言是 DIRECT_LANGUAGES。
- *    - DIRECT：时区不动，页面看到的就是系统真实时区；语言改成 DIRECT_LANGUAGES。
- *    - SPOOF ：伪装成 TARGET_TZ，语言改成 SPOOF_LANGUAGES；也可写 SPOOF:Europe/London 指定别的时区。
+ * 1. 是否伪装时区由页面 location.hostname 在运行时按 RULES 判断：
+ *    - DIRECT：保持系统真实时区，不碰页面任何原生 API。
+ *    - SPOOF ：伪装成 TARGET_TZ；也可写 SPOOF:Europe/London 指定别的时区。
+ *    本扩展不修改页面语言或 Accept-Language 请求头（如需英文环境，请直接将浏览器设为 en-US）。
  * 2. RULES 写法与 Clash 一致：'类型,值,策略'，从上往下，先命中先生效。
  *    支持的类型：
  *      DOMAIN          完整域名
@@ -38,17 +34,11 @@
   /** 默认伪装的时区（规则里写 SPOOF 就用它） */
   const TARGET_TZ = 'America/New_York';
 
-  /** 直连（DIRECT）站点上页面看到的语言：navigator.language(s) 与 Intl / toLocale* 的默认语言。时区不动 */
-  const DIRECT_LANGUAGES = ['zh-CN', 'zh'];
-
-  /** 伪装（SPOOF）站点上页面看到的语言，同上；跟美国时区配套，不随浏览器界面语言变 */
-  const SPOOF_LANGUAGES = ['en-US', 'en'];
-
   /** 给同源 iframe（含 about:blank / srcdoc）补丁 */
   const PATCH_IFRAMES = true;
 
   /**
-   * 给 SPOOF 站点上的同源（及 blob:）专用 Worker 补丁（用 Blob 包一层再启动），默认开启以保证 Worker 与页面的时区和语言一致。
+   * 给 SPOOF 站点上的同源 / blob: / data: 专用 Worker 补丁，默认开启以保证 Worker 与页面的时区一致。
    * 后台通过 webRequest 预检响应头 CSP / Trusted Types（并结合页面 <meta> CSP），受限时自动回退原生且不触发拦截报错；
    * 其余副作用见文件末尾「已知限制」，可改成 false 关闭。
    */
@@ -361,11 +351,10 @@
    * @param tz     目标时区，如 'America/New_York'
    * @param shared 可选：{ sources: WeakMap, realms: WeakSet }，同一页面的多个 window 共用，
    *               这样跨 iframe 调用 Function.prototype.toString 也能伪装
-   * @param langs  可选：如 ['zh-CN', 'zh']，改 navigator.language(s) 和 Intl / toLocale* 的默认语言；
-   *               tz 为 null 时只改语言
    */
-  function patchRealm(win, tz, shared, langs) {
+  function patchRealm(win, tz, shared) {
     'use strict';
+    if (!tz) return;
     shared = shared || {};
     if (!shared.sources) shared.sources = new WeakMap();
     if (!shared.realms) shared.realms = new WeakSet();
@@ -480,75 +469,6 @@
       install(target, name, Fake);
     }
 
-    const OrigDTF = win.Intl && win.Intl.DateTimeFormat;
-    if (langs) patchLanguage(langs);
-    if (!tz) {
-      if (langs && OrigDTF) patchDirectDateNames(langs[0], OrigDTF);
-      if (shared.workerHref) patchWorkerBaseUrl(shared.workerHref);
-      hookToString();
-      return;
-    }
-
-    /** DIRECT 站点在非目标语言系统上（如英文系统访问中文站）只翻译 Date toString / toTimeString / Date() 括号里的时区全称 */
-    function patchDirectDateNames(lang, BaseDTF) {
-      try {
-        const origToStr = DateProto.toString;
-        const origToTime = DateProto.toTimeString;
-        const origGetTime = DateProto.getTime;
-        const origNow = RealDate.now;
-        const fmtParts = BaseDTF.prototype.formatToParts;
-        const osTz = new BaseDTF().resolvedOptions().timeZone;
-        const dtfLoc = new BaseDTF(lang, { timeZone: osTz, timeZoneName: 'long' });
-        const pick = (t) => {
-          for (const p of Reflect.apply(fmtParts, dtfLoc, [t])) if (p.type === 'timeZoneName') return p.value;
-          return '';
-        };
-        const parens = (s) => {
-          const i = s.lastIndexOf('(');
-          return i !== -1 && s.endsWith(')') ? s.slice(i + 1, -1) : '';
-        };
-        const jan = RealDate.UTC(2024, 0, 1, 12);
-        const jul = RealDate.UTC(2024, 6, 1, 12);
-        const rawJan = parens(Reflect.apply(origToStr, new RealDate(jan), []));
-        const rawJul = parens(Reflect.apply(origToStr, new RealDate(jul), []));
-        const locJan = pick(jan);
-        const locJul = pick(jul);
-        if (!rawJan || !locJan || (rawJan === locJan && rawJul === locJul)) return;
-        const nameMap = new Map([[rawJan, locJan]]);
-        if (rawJul && locJul) nameMap.set(rawJul, locJul);
-        const localize = (str, t) => {
-          const i = str.lastIndexOf('(');
-          if (i === -1 || !str.endsWith(')')) return str;
-          const raw = str.slice(i + 1, -1);
-          let loc = nameMap.get(raw);
-          if (loc === undefined) {
-            loc = (t === t ? pick(t) : '') || raw;
-            nameMap.set(raw, loc);
-          }
-          return str.slice(0, i + 1) + loc + ')';
-        };
-        const methods = {
-          toString() {
-            const s = Reflect.apply(origToStr, this, []);
-            return s === 'Invalid Date' ? s : localize(s, Reflect.apply(origGetTime, this, []));
-          },
-          toTimeString() {
-            const s = Reflect.apply(origToTime, this, []);
-            return s === 'Invalid Date' ? s : localize(s, Reflect.apply(origGetTime, this, []));
-          },
-        };
-        install(DateProto, 'toString', wrapFn(methods.toString));
-        install(DateProto, 'toTimeString', wrapFn(methods.toTimeString));
-        const FakeDate = function Date(year, monthIndex, date, hours, minutes, seconds, ms) {
-          try {
-            if (!new.target) return localize(Reflect.apply(RealDate, this, []), Reflect.apply(origNow, RealDate, []));
-            return Reflect.construct(RealDate, arguments, new.target);
-          } catch (e) { scrub(e); throw e; }
-        };
-        wrapConstructor(win, 'Date', RealDate, FakeDate);
-      } catch (e) { /* 无法读取系统时区名时保持原生 */ }
-    }
-
     // ---------- 保存原生实现（补丁之前） ----------
 
     const getTime = DateProto.getTime;
@@ -573,11 +493,11 @@
       timeZone: tz, era: 'short', year: 'numeric', month: 'numeric', day: 'numeric',
       hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
     }));
-    // patchLanguage 已在取 NativeDTF 之前运行，所以 SPOOF 模式下 dtfName(undefined) 也会自动取到 en-US，
-    // 使 Date.prototype.toString() 的时区全称与伪装语言一致；此时复用同一个格式化器避免夏令时重复 formatToParts
+    // 时区全称跟随浏览器真实 locale；英语 locale 下 dtfNameEn 直接复用 dtfName 避免重复格式化
     const dtfName = lazy(() => new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' }));
-    const sameEnName = !!(langs && /^en(?:-|$)/i.test(langs[0]));
-    const dtfNameEn = sameEnName ? dtfName : lazy(() => new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
+    const dtfNameEn = lazy(() => /^en(?:-|$)/i.test(dtfName().resolvedOptions().locale)
+      ? dtfName()
+      : new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
 
     /** 公历日期 -> 距 1970-01-01 的天数（纯数字运算，不受 Date 范围限制；month 为 1~12） */
     function daysFromCivil(y, m, d) {
@@ -773,7 +693,7 @@
       if (!isDaylight(t, f)) return ref.std;
       if (t >= 0) {
         const en = pickZoneName(dtfNameEn(), t);
-        if (/Daylight|Summer/i.test(en)) return sameEnName ? en : pickZoneName(dtfName(), t);
+        if (/Daylight|Summer/i.test(en)) return dtfNameEn() === dtfName() ? en : pickZoneName(dtfName(), t);
       }
       return ref.dst || ref.std;
     }
@@ -1098,108 +1018,6 @@
     if (shared.workerHref) patchWorkerBaseUrl(shared.workerHref);
     hookToString();
 
-    // ---------- 语言：navigator.language(s)，以及没传 locales 时 Intl / toLocale* 的默认语言 ----------
-
-    function patchLanguage(langs) {
-      const lang = langs[0];
-      const frozen = Object.freeze(langs.slice());
-
-      const NavProto = (win.Navigator || win.WorkerNavigator || {}).prototype; // worker 里是 WorkerNavigator
-      for (const [key, val] of [['language', lang], ['languages', frozen]]) {
-        const old = NavProto && Object.getOwnPropertyDescriptor(NavProto, key);
-        if (!old || !old.get) continue;
-        const origGet = old.get;
-        const holder = {
-          get [key]() {
-            try {
-              Reflect.apply(origGet, this, []); // 保留原生 receiver 校验（如 Navigator.prototype.language 抛 Illegal invocation）
-              return val;
-            } catch (e) { scrub(e); throw e; }
-          },
-        };
-        const get = disguise(Object.getOwnPropertyDescriptor(holder, key).get); // name 为 'get language'
-        Object.defineProperty(NavProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
-      }
-
-      // 按 ECMA-402 CanonicalizeLocaleList：undefined、非 string/null 的原始值、空数组、无有效索引元素的类数组（如 {}、new Set()、[,]）
-      // 均落回系统 DefaultLocale()；必须保留 null（抛 TypeError）、string（含 '' 抛 RangeError）与 Intl.Locale 实例
-      const objToStr = Object.prototype.toString;
-      const isDefaultLocale = (v) => {
-        if (v === undefined) return true;
-        if (v === null || typeof v === 'string') return false;
-        if (typeof v !== 'object' && typeof v !== 'function') return true;
-        if (objToStr.call(v) === '[object Intl.Locale]') return false;
-        const len = Number(v.length);
-        if (!(len >= 1)) return true;
-        const n = Math.min(Math.trunc(len), 1024);
-        for (let i = 0; i < n; i++) if (i in v) return false;
-        return len <= 1024;
-      };
-      // V8 对显式传入 'en-US'/'zh-CN' 的 PluralRules 会把 resolvedOptions().locale 截成 'en'/'zh'，
-      // 而原生默认构造返回完整的 'en-US'/'zh-CN'；仅对默认构造的实例还原完整 tag
-      const defaultPlural = new WeakSet();
-      for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat',
-        'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
-        const Native = win.Intl[name];
-        if (typeof Native !== 'function') continue;
-        const callable = name === 'DateTimeFormat' || name === 'NumberFormat' || name === 'Collator'; // 这三个可以不带 new
-        const isPR = name === 'PluralRules';
-        const Fake = { [name]: function () {
-          try {
-            if (!new.target && !callable) return Reflect.apply(Native, this, arguments); // 让原生去报 "requires 'new'"
-            const args = [];
-            for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-            const defaulted = isDefaultLocale(args[0]);
-            if (defaulted) args[0] = lang;
-            const inst = Reflect.construct(Native, args, new.target || Fake);
-            if (isPR && defaulted) defaultPlural.add(inst);
-            return inst;
-          } catch (e) { scrub(e); throw e; }
-        } }[name];
-        wrapConstructor(win.Intl, name, Native, Fake);
-        if (isPR) {
-          const origRO = Native.prototype.resolvedOptions;
-          if (typeof origRO === 'function') {
-            const holder = {
-              resolvedOptions() {
-                const opts = Reflect.apply(origRO, this, arguments);
-                if (defaultPlural.has(this)) opts.locale = lang;
-                return opts;
-              },
-            };
-            Object.defineProperty(holder.resolvedOptions, 'length', { value: origRO.length });
-            install(Native.prototype, 'resolvedOptions', wrapFn(holder.resolvedOptions));
-          }
-        }
-      }
-
-      // toLocale* / localeCompare：第 index 个参数 locales 走默认语言时补上 lang
-      function defaultLocale(proto, key, index) {
-        const orig = proto && proto[key];
-        if (typeof orig !== 'function') return;
-        const holder = { [key]() {
-          const args = [];
-          for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-          if (isDefaultLocale(args[index])) args[index] = lang;
-          return Reflect.apply(orig, this, args);
-        } };
-        Object.defineProperty(holder[key], 'length', { value: orig.length });
-        install(proto, key, wrapFn(holder[key]));
-      }
-      for (const key of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) defaultLocale(DateProto, key, 0);
-      defaultLocale(win.Number.prototype, 'toLocaleString', 0);
-      defaultLocale(win.BigInt && win.BigInt.prototype, 'toLocaleString', 0);
-      defaultLocale(win.String.prototype, 'localeCompare', 1);
-      defaultLocale(win.String.prototype, 'toLocaleUpperCase', 0);
-      defaultLocale(win.String.prototype, 'toLocaleLowerCase', 0);
-      const T = win.Temporal;
-      if (T) {
-        for (const name of ['Instant', 'ZonedDateTime', 'PlainDate', 'PlainTime', 'PlainDateTime', 'PlainYearMonth', 'PlainMonthDay', 'Duration']) {
-          defaultLocale(T[name] && T[name].prototype, 'toLocaleString', 0);
-        }
-      }
-    }
-
     // ---------- Worker 基准地址：同源 Worker 被 blob: 包装后还原 self.location 与相对路径解析 ----------
 
     function patchWorkerBaseUrl(href) {
@@ -1318,7 +1136,7 @@
   // ======================================================================
 
   /** 给同源 iframe 补丁：getter 钩子 + 同步 DOM 插入钩子 + MutationObserver，尽力而为 */
-  function hookFrames(win, tz, shared, langs, getWorkerSource, blobState) {
+  function hookFrames(win, tz, shared, getWorkerSource, blobState) {
     const proto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
     if (!proto || shared.hooked.has(proto)) return;
     shared.hooked.add(proto);
@@ -1330,9 +1148,9 @@
         if (!w) return;
         // 带真实主机名的同源 iframe 已由 manifest 的 all_frames: true 在 document_start 独立注入，避免重复补丁和重复挂 observer
         if (w.location && w.location.hostname) return;
-        patchRealm(w, tz, shared, langs); // 跨域 iframe 访问 w.location / w.Date 会抛 SecurityError，直接放弃
+        patchRealm(w, tz, shared); // 跨域 iframe 访问 w.location / w.Date 会抛 SecurityError，直接放弃
         if (getWorkerSource) hookWorkers(w, shared, getWorkerSource, blobState);
-        hookFrames(w, tz, shared, langs, getWorkerSource, blobState); // iframe 里面再嵌的 iframe 也处理
+        hookFrames(w, tz, shared, getWorkerSource, blobState); // iframe 里面再嵌的 iframe 也处理
       } catch (e) { /* 跨域或已销毁，忽略 */ }
     }
 
@@ -1465,12 +1283,12 @@
   }
 
   /** 把补丁源码生成成可以放进 Worker 的脚本文本；wholeScript=true 表示整份 Worker 脚本都是外层包装（用户代码在外部 URL），workerHref 为同源脚本原 URL */
-  function buildWorkerPatchSource(tz, langs, patchFnSource, wholeScript, workerHref) {
+  function buildWorkerPatchSource(tz, patchFnSource, wholeScript, workerHref) {
     const lines = wholeScript ? 1e9 : patchFnSource.split('\n').length;
     const cfg = workerHref
       ? '{ workerLines: ' + lines + ', workerHref: ' + JSON.stringify(workerHref) + ' }'
       : '{ workerLines: ' + lines + ' }';
-    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', ' + cfg + ', ' + JSON.stringify(langs) + ');\n';
+    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', ' + cfg + ');\n';
   }
 
   // Worker 包装能力位掩码（与 src/background.js 保持一致）：
@@ -1781,7 +1599,7 @@
     Object.assign(__GEO_LOCALE_TEST__, {
       RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
       metaCspCaps, composeDataWorkerUrl, buildStatusLabel, installStatusResponder,
-      buildWorkerPatchSource: (tz, langs, wholeScript, workerHref) => buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm), wholeScript, workerHref),
+      buildWorkerPatchSource: (tz, wholeScript, workerHref) => buildWorkerPatchSource(tz, nativeFnToString.call(patchRealm), wholeScript, workerHref),
     });
     if (__GEO_LOCALE_TEST__.noInstall) return;
   }
@@ -1805,39 +1623,36 @@
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
-  // SPOOF：改时区，语言改成 SPOOF_LANGUAGES；DIRECT：时区不动，只把语言改成 DIRECT_LANGUAGES。
-  // about:blank 等没有主机名的 DIRECT 页面不动（由父页面的 iframe 钩子处理）
+  // SPOOF：改时区；DIRECT（含 about:blank 等无主机名页面）：保持系统真实时区，不碰页面任何原生 API
   const tz = policy.mode === 'SPOOF' ? policy.tz : null;
-  const langs = policy.mode === 'SPOOF' ? SPOOF_LANGUAGES : policy.host ? DIRECT_LANGUAGES : null;
   let applied = false; // 是否真的打上了补丁
-  if (tz || langs) {
+  if (tz) {
     if (claimReusedRealm()) {
       applied = true;
     } else {
       const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet(), childDocs: new WeakMap(), extOrigin: EXT_ORIGIN };
       try {
-        patchRealm(globalThis, tz, shared, langs);
+        patchRealm(globalThis, tz, shared);
         applied = true;
       } catch (e) {
         console.warn('[Geo Locale] 补丁失败:', e);
       }
       if (applied && typeof window !== 'undefined' && window === globalThis) {
-        // 仅在 SPOOF（改了时区）站点启用 Worker 补丁；国内/内网 DIRECT 站点不包装，避免无谓拦截与相对路径风险
         // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
         let patchFnSrc = null, workerConcatSrc = null, workerLoaderSrc = null;
-        const getWorkerSource = PATCH_WORKERS && tz
+        const getWorkerSource = PATCH_WORKERS
           ? (wholeScript, workerHref) => {
             if (workerHref) {
-              return buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), wholeScript, workerHref);
+              return buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), wholeScript, workerHref);
             }
             return wholeScript
-              ? (workerLoaderSrc || (workerLoaderSrc = buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), true)))
-              : (workerConcatSrc || (workerConcatSrc = buildWorkerPatchSource(tz, langs, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), false)));
+              ? (workerLoaderSrc || (workerLoaderSrc = buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), true)))
+              : (workerConcatSrc || (workerConcatSrc = buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), false)));
           }
           : null;
         const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
         if (PATCH_IFRAMES) {
-          hookFrames(window, tz, shared, langs, getWorkerSource, blobState);
+          hookFrames(window, tz, shared, getWorkerSource, blobState);
           try {
             window.addEventListener(REALM_SYNC, (ev) => {
               if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation();
@@ -1873,9 +1688,6 @@
       if (applied) return '🇺🇸 ' + host + '已伪装 ' + policy.tz + rule;
       return '⚠️ ' + host + '未伪装（补丁失败' + (policy.rule ? '，' + policy.rule : '') + '）';
     }
-    if (policy.host && !applied) {
-      return '⚠️ ' + host + '直连（补丁失败' + (policy.rule ? '，' + policy.rule : '') + '）';
-    }
     return '🇨🇳 ' + host + '直连' + rule;
   }
 
@@ -1896,10 +1708,10 @@
   // 1. Worker / SharedWorker / ServiceWorker：
   //    PATCH_WORKERS = true（默认）时，在 SPOOF 站点会把同源及 blob: 的专用 Worker 用 Blob 包一层，
   //    data: 专用 Worker 保持 data: 协议拼接补丁（超 Chrome ~2 MiB URL 上限时回退原生），
-  //    使 Worker 里的时区与语言和页面一致；国内/内网 DIRECT 站点不包装。
+  //    使 Worker 里的时区和页面一致；国内/内网 DIRECT 站点不做任何补丁。
   //    后台通过 webRequest 只读预检响应头里的 CSP / Trusted Types，页面内同步校验 <meta> CSP，
-  //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；离线 Service Worker 缓存等未经过 webRequest
-  //    的页面会保守跳过同源 Worker 包装。
+  //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；后台预检结果异步返回前（页面最早期同步创建的）
+  //    或离线 Service Worker 缓存等未经过 webRequest 的同源 Worker 会保守回退原生（跑在系统真实时区）。
   //    副作用：同源 Worker 被 blob: 包装后会还原 self.location 与常用相对 URL 解析（importScripts / fetch / Request /
   //    XMLHttpRequest.open / WebSocket / EventSource / Worker；若脚本地址发生 HTTP 重定向，仍按请求时的原 URL）；
   //    blob: Worker 的 self.location 会变成新的 blob: 地址，data: Worker 的 self.location.href 会包含拼接的
@@ -1932,9 +1744,8 @@
   //    toString 里的时区全称取「该时区近年的标准/夏令时名称」，1970 年以前按现行规则外推夏令时，
   //    与 Chrome 在测试里逐字一致（NY、London、Lord_Howe、Kolkata、Sao_Paulo、Kathmandu），
   //    但个别时区在 1970 年以前的夏令时标记可能与 ICU 原生有出入。
-  // 5. 本脚本只改 JS 层看到的时区与语言（HTTP 请求头 Accept-Language 由扩展的 declarativeNetRequest
-  //    静态规则改写）；系统时区、其他 HTTP 头、TCP 指纹等不在管辖内。
-  //    页面脚本也改不到浏览器原生控件（如 <input type="date"> 的显示格式）和浏览器界面的语言，
-  //    它们仍跟随浏览器 / 系统设置。
+  // 5. 本脚本只改 JS 层看到的时区，不修改语言（navigator.language(s) / Intl 默认 locale / HTTP Accept-Language）；
+  //    如需统一英文环境，请直接将浏览器默认语言设为 en-US。系统时区、HTTP 头、TCP/WebRTC 指纹等不在管辖内。
+  //    页面脚本也改不到浏览器原生控件（如 <input type="date"> 的显示格式），它们仍跟随浏览器 / 系统设置。
 })();
 

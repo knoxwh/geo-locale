@@ -3,7 +3,7 @@
 //   - 被钩 API 的形状：name / length / toString / prototype / 属性描述符 / 原型链 / 能否 new / 错误调用的报错类型与文案；
 //   - 真 ICU 输出：Date / Intl / Temporal / toLocale* / navigator.language(s)；
 //   - 环境：顶层、同源 about:blank / srcdoc / URL iframe、跨域 iframe、URL / module / blob Worker、各种 iframe 插入路径、Trusted Types 页面。
-// 基准是原生 Chrome 直接跑在目标环境里：SPOOF 页对比 TZ=America/New_York + en-US 的原生结果，DIRECT 页对比 TZ=Asia/Shanghai + zh-CN。
+// 基准是原生 Chrome 直接跑在目标环境里：SPOOF 页对比 TZ=America/New_York + 同一浏览器语言的原生结果，DIRECT 页对比同一系统时区 + 同一浏览器语言（零修改）。
 // 期望伪装的值因此也必须与原生逐字相同；KNOWN 里是已知限制，只报告不算失败。有意外差异时退出码为 1。
 // 只连 127.0.0.1：--host-resolver-rules 把假域名映射到本机、其余域名一律解析失败，--no-proxy-server，关掉后台联网和组件更新，
 // 每次用全新的临时用户目录，不碰你自己的 Chrome 配置。扩展本身不需要任何依赖，这个脚本也只用 Node 内置模块。
@@ -24,9 +24,8 @@ const HOSTS = [SPOOF_HOST, OTHER_HOST, DIRECT_HOST, OTHER_DIRECT_HOST];
 // 已知：src/geo-locale.js 末尾「已知限制」里写明的；待修：这个脚本发现、还没修的真实差异，修好后删掉对应条目。
 const P = String.raw`^\[ext [^\]]+\] `;
 const KNOWN = [
-  [new RegExp(P + String.raw`(spoof|direct)/ins/(innerHTML-equal-count|shadowRoot\.innerHTML|setHTMLUnsafe|range\.insertNode|document\.write|window\.open)$`), '已知', '这些插入方式没有同步钩子（等 MutationObserver）或不覆盖'],
+  [new RegExp(P + String.raw`spoof/ins/(innerHTML-equal-count|shadowRoot\.innerHTML|setHTMLUnsafe|range\.insertNode|document\.write|window\.open)$`), '已知', '这些插入方式没有同步钩子（等 MutationObserver）或不覆盖'],
   [new RegExp(P + String.raw`spoof/workers/(nested|shared)/`), '已知', '嵌套 / SharedWorker 不补丁'],
-  [new RegExp(P + String.raw`direct/workers/`), '已知', 'DIRECT 站点的 Worker 不补丁（系统语言不是中文时才看得出来）'],
   [new RegExp(P + String.raw`spoof-tt/console/(\[EXT\] )?This document requires 'TrustedHTML' assignment`), '已知', '页面自己往 innerHTML 写裸字符串被 Trusted Types 拦截时，调用栈顶是本脚本，记成扩展报错'],
   [new RegExp(P + String.raw`[^/]+/frames/(blank|srcdoc|nested-blank|same-origin-url)/shape\.Temporal\.`), '已知', '旧版 V8 的 Temporal 在首次访问时按访问者 realm 创建（仅对 Chrome < 158 放行）', (ver) => ver > 0 && ver < 158],
 ];
@@ -502,8 +501,8 @@ function compare(label, base, test, report, chromeMajor) {
 }
 
 async function main() {
-  if (!existsSync(join(ROOT, 'src/user-rules.js')) || !existsSync(join(ROOT, 'rules/accept-language.json'))) {
-    console.error('先运行 node scripts/gen-rules.mjs（扩展需要 src/user-rules.js 和 rules/accept-language.json）');
+  if (!existsSync(join(ROOT, 'src/user-rules.js'))) {
+    console.error('先准备 src/user-rules.js：cp src/user-rules.example.js src/user-rules.js');
     process.exit(2);
   }
   const { server, port, log } = await startServer();
@@ -511,14 +510,18 @@ async function main() {
   const spoofPages = [['spoof', url(SPOOF_HOST, '/ab')], ['spoof-tt', url(SPOOF_HOST, '/tt')]];
   const directPages = [['direct', url(DIRECT_HOST, '/ab')]];
   try {
-    console.log('原生基准：TZ=America/New_York en-US / TZ=Asia/Shanghai zh-CN');
-    const nativeNY = await runChrome({ tz: 'America/New_York', lang: 'en-US', withExt: false, pages: spoofPages });
-    const ENVS = [['Asia/Shanghai', 'zh-CN'], ['Europe/London', 'en-US']]; // 装扩展时的系统环境：常见的上海 + 中文，以及伦敦 + 英文（让 DIRECT 的语言补丁真正起作用）
-    const nativeDirect = {}; // DIRECT 不改时区，基准是同一系统时区下的原生 zh-CN
-    for (const [tz] of ENVS) nativeDirect[tz] = await runChrome({ tz, lang: 'zh-CN', withExt: false, pages: directPages });
-    console.log(nativeNY.browser);
-    const chromeMajor = Number((nativeNY.browser.match(/Chrome\/(\d+)/) || [])[1]) || 0;
-    if (VERBOSE) console.log(JSON.stringify(nativeNY.pages.spoof).slice(0, 1500));
+    const ENVS = [['Asia/Shanghai', 'en-US'], ['Asia/Shanghai', 'zh-CN']]; // 英文与中文 Chrome 下分别校验：SPOOF 对齐纽约 + 同语言，DIRECT 零修改
+    console.log('原生基准：TZ=America/New_York & TZ=Asia/Shanghai（en-US / zh-CN）');
+    const nativeNY = {};
+    const nativeDirect = {};
+    for (const [tz, lang] of ENVS) {
+      nativeNY[lang] = await runChrome({ tz: 'America/New_York', lang, withExt: false, pages: spoofPages });
+      nativeDirect[tz + '|' + lang] = await runChrome({ tz, lang, withExt: false, pages: directPages });
+    }
+    const browserVer = nativeNY['en-US'].browser;
+    console.log(browserVer);
+    const chromeMajor = Number((browserVer.match(/Chrome\/(\d+)/) || [])[1]) || 0;
+    if (VERBOSE) console.log(JSON.stringify(nativeNY['en-US'].pages.spoof).slice(0, 1500));
     // 基准本身要对：Chrome 必须真的跑在目标时区和语言里，且 Worker 基准探针全部成功（避免两侧同时报错误判为一致）
     const sanity = (r, tz, lang) => {
       const page = r.pages[Object.keys(r.pages)[0]].result || {};
@@ -540,16 +543,18 @@ async function main() {
         }
       }
     };
-    sanity(nativeNY, 'America/New_York', 'en-US');
-    for (const [tz] of ENVS) sanity(nativeDirect[tz], tz, 'zh-CN');
+    for (const [tz, lang] of ENVS) {
+      sanity(nativeNY[lang], 'America/New_York', lang);
+      sanity(nativeDirect[tz + '|' + lang], tz, lang);
+    }
     const report = { same: 0, known: [], fail: [] };
     for (const [tz, lang] of ENVS) {
       const ext = await runChrome({ tz, lang, withExt: true, pages: [...spoofPages, ...directPages] });
       const tag = `[ext ${tz} ${lang}] `;
-      for (const name of Object.keys(nativeNY.pages)) compare(tag + name, nativeNY.pages[name], ext.pages[name], report, chromeMajor);
-      compare(tag + 'direct', nativeDirect[tz].pages.direct, ext.pages.direct, report, chromeMajor);
+      for (const name of Object.keys(nativeNY[lang].pages)) compare(tag + name, nativeNY[lang].pages[name], ext.pages[name], report, chromeMajor);
+      compare(tag + 'direct', nativeDirect[tz + '|' + lang].pages.direct, ext.pages.direct, report, chromeMajor);
       if (PERF) {
-        console.log(`\n性能（${tz} ${lang}，ms）：\n  原生(纽约)`, JSON.stringify(nativeNY.pages.spoof.result.perf), '\n  扩展      ', JSON.stringify(ext.pages.spoof.result.perf));
+        console.log(`\n性能（${tz} ${lang}，ms）：\n  原生(纽约)`, JSON.stringify(nativeNY[lang].pages.spoof.result.perf), '\n  扩展      ', JSON.stringify(ext.pages.spoof.result.perf));
       }
     }
     const external = log.filter((l) => !HOSTS.includes(l.split('/')[0]));

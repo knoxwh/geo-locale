@@ -3,6 +3,5 @@
 # Chrome 加载未打包扩展时生成 / created by Chrome
 _metadata/
 
-# 本机生成 / generated locally: node scripts/gen-rules.mjs
+# 用户自定义规则，从 src/user-rules.example.js 复制 / copy from src/user-rules.example.js
 src/user-rules.js
-rules/

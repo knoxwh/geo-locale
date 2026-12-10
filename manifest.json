@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Geo Locale",
   "version": "1.0.0",
-  "description": "按地区切换时区和语言：国外站点伪装成 America/New_York 时区和 en-US，国内和内网站点用中文",
+  "description": "按地区切换时区：国外站点伪装成 America/New_York，国内和内网站点保持系统真实时区",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -10,7 +10,6 @@
     "128": "icons/icon128.png"
   },
   "permissions": [
-    "declarativeNetRequest",
     "webRequest"
   ],
   "host_permissions": [
@@ -25,15 +24,6 @@
       "16": "icons/states/default16.png",
       "32": "icons/states/default32.png"
     }
-  },
-  "declarative_net_request": {
-    "rule_resources": [
-      {
-        "id": "accept_language",
-        "enabled": true,
-        "path": "rules/accept-language.json"
-      }
-    ]
   },
   "content_scripts": [
     {
