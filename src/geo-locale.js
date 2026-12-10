@@ -480,8 +480,73 @@
       install(target, name, Fake);
     }
 
+    const OrigDTF = win.Intl && win.Intl.DateTimeFormat;
     if (langs) patchLanguage(langs);
-    if (!tz) { hookToString(); return; }
+    if (!tz) {
+      if (langs && OrigDTF) patchDirectDateNames(langs[0], OrigDTF);
+      hookToString();
+      return;
+    }
+
+    /** DIRECT 站点在非目标语言系统上（如英文系统访问中文站）只翻译 Date toString / toTimeString / Date() 括号里的时区全称 */
+    function patchDirectDateNames(lang, BaseDTF) {
+      try {
+        const origToStr = DateProto.toString;
+        const origToTime = DateProto.toTimeString;
+        const origGetTime = DateProto.getTime;
+        const origNow = RealDate.now;
+        const fmtParts = BaseDTF.prototype.formatToParts;
+        const osTz = new BaseDTF().resolvedOptions().timeZone;
+        const dtfLoc = new BaseDTF(lang, { timeZone: osTz, timeZoneName: 'long' });
+        const pick = (t) => {
+          for (const p of Reflect.apply(fmtParts, dtfLoc, [t])) if (p.type === 'timeZoneName') return p.value;
+          return '';
+        };
+        const parens = (s) => {
+          const i = s.lastIndexOf('(');
+          return i !== -1 && s.endsWith(')') ? s.slice(i + 1, -1) : '';
+        };
+        const jan = RealDate.UTC(2024, 0, 1, 12);
+        const jul = RealDate.UTC(2024, 6, 1, 12);
+        const rawJan = parens(Reflect.apply(origToStr, new RealDate(jan), []));
+        const rawJul = parens(Reflect.apply(origToStr, new RealDate(jul), []));
+        const locJan = pick(jan);
+        const locJul = pick(jul);
+        if (!rawJan || !locJan || (rawJan === locJan && rawJul === locJul)) return;
+        const nameMap = new Map([[rawJan, locJan]]);
+        if (rawJul && locJul) nameMap.set(rawJul, locJul);
+        const localize = (str, t) => {
+          const i = str.lastIndexOf('(');
+          if (i === -1 || !str.endsWith(')')) return str;
+          const raw = str.slice(i + 1, -1);
+          let loc = nameMap.get(raw);
+          if (loc === undefined) {
+            loc = (t === t ? pick(t) : '') || raw;
+            nameMap.set(raw, loc);
+          }
+          return str.slice(0, i + 1) + loc + ')';
+        };
+        const methods = {
+          toString() {
+            const s = Reflect.apply(origToStr, this, []);
+            return s === 'Invalid Date' ? s : localize(s, Reflect.apply(origGetTime, this, []));
+          },
+          toTimeString() {
+            const s = Reflect.apply(origToTime, this, []);
+            return s === 'Invalid Date' ? s : localize(s, Reflect.apply(origGetTime, this, []));
+          },
+        };
+        install(DateProto, 'toString', wrapFn(methods.toString));
+        install(DateProto, 'toTimeString', wrapFn(methods.toTimeString));
+        const FakeDate = function Date(year, monthIndex, date, hours, minutes, seconds, ms) {
+          try {
+            if (!new.target) return localize(Reflect.apply(RealDate, this, []), Reflect.apply(origNow, RealDate, []));
+            return Reflect.construct(RealDate, arguments, new.target);
+          } catch (e) { scrub(e); throw e; }
+        };
+        wrapConstructor(win, 'Date', RealDate, FakeDate);
+      } catch (e) { /* 无法读取系统时区名时保持原生 */ }
+    }
 
     // ---------- 保存原生实现（补丁之前） ----------
 
@@ -821,54 +886,94 @@
 
     // ---------- Date.prototype 与 Date.parse ----------
 
+    // 补丁前先保存原生方法，供错误 receiver 时复现精确报错文案，以及探测历史 LMT 偏移精度
+    const origDate = Object.create(null);
+    for (const key of [
+      'getTimezoneOffset', 'getFullYear', 'getYear', 'getMonth', 'getDate', 'getDay',
+      'getHours', 'getMinutes', 'getSeconds', 'getMilliseconds',
+      'setFullYear', 'setMonth', 'setDate', 'setHours', 'setMinutes', 'setSeconds', 'setMilliseconds', 'setYear',
+      'toString', 'toDateString', 'toTimeString',
+    ]) origDate[key] = DateProto[key];
+
+    // Chrome 156+ (V8 646e0b7) 的 getTimezoneOffset() 对 1900 年前历史 LMT 偏移保留小数分钟，此前截断为整数；
+    // 在 1800-01-01 12:00 UTC 探测一次原生行为，整分系统时区回退到 UA 的 Chrome 主版本 >= 156
+    const fractionalOffset = (() => {
+      try {
+        const probe = -5364619200000; // Date.UTC(1800, 0, 1, 12)
+        const d = new RealDate(probe);
+        const gto = Reflect.apply(origDate.getTimezoneOffset, d, []);
+        const local = RealDate.UTC(
+          Reflect.apply(origDate.getFullYear, d, []), Reflect.apply(origDate.getMonth, d, []),
+          Reflect.apply(origDate.getDate, d, []), Reflect.apply(origDate.getHours, d, []),
+          Reflect.apply(origDate.getMinutes, d, []), Reflect.apply(origDate.getSeconds, d, []),
+          Reflect.apply(origDate.getMilliseconds, d, [])
+        );
+        const westMs = probe - local;
+        if (Number.isFinite(gto) && Number.isFinite(westMs) && westMs % 60000 !== 0) {
+          if (Math.round(gto * 60000) === westMs) return true;
+          if (gto === Math.trunc(westMs / 60000)) return false;
+        }
+        const ua = win.navigator && win.navigator.userAgent;
+        const m = typeof ua === 'string' && /Chrome\/(\d+)\./.exec(ua);
+        return m ? Number(m[1]) >= 156 : false;
+      } catch (e) { return false; }
+    })();
+
+    function readTime(self, orig) {
+      try { return Reflect.apply(getTime, self, []); }
+      catch (e) { return Reflect.apply(orig, self, []); }
+    }
+
     /** 以下用对象字面量的方法简写定义：name 正确、没有 prototype、不能 new，和原生方法一致 */
     const methods = {
       // ----- 读取 -----
       getTimezoneOffset() {
-        const t = Reflect.apply(getTime, this, []);
-        return t !== t ? NaN : (0 - Math.trunc(offsetAt(t) / 60000));
+        const t = readTime(this, origDate.getTimezoneOffset);
+        if (t !== t) return NaN;
+        const mins = offsetAt(t) / 60000;
+        return 0 - (fractionalOffset ? mins : Math.trunc(mins));
       },
-      getFullYear() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).year; },
-      getYear() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).year - 1900; },
-      getMonth() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).month; },
-      getDate() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).day; },
-      getDay() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).dow; },
-      getHours() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).hour; },
-      getMinutes() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).minute; },
-      getSeconds() { const t = Reflect.apply(getTime, this, []); return t !== t ? NaN : fieldsAt(t).second; },
+      getFullYear() { const t = readTime(this, origDate.getFullYear); return t !== t ? NaN : fieldsAt(t).year; },
+      getYear() { const t = readTime(this, origDate.getYear); return t !== t ? NaN : fieldsAt(t).year - 1900; },
+      getMonth() { const t = readTime(this, origDate.getMonth); return t !== t ? NaN : fieldsAt(t).month; },
+      getDate() { const t = readTime(this, origDate.getDate); return t !== t ? NaN : fieldsAt(t).day; },
+      getDay() { const t = readTime(this, origDate.getDay); return t !== t ? NaN : fieldsAt(t).dow; },
+      getHours() { const t = readTime(this, origDate.getHours); return t !== t ? NaN : fieldsAt(t).hour; },
+      getMinutes() { const t = readTime(this, origDate.getMinutes); return t !== t ? NaN : fieldsAt(t).minute; },
+      getSeconds() { const t = readTime(this, origDate.getSeconds); return t !== t ? NaN : fieldsAt(t).second; },
       // 负时间戳也要得到 0~999
       getMilliseconds() {
-        const t = Reflect.apply(getTime, this, []);
+        const t = readTime(this, origDate.getMilliseconds);
         return t !== t ? NaN : ((t % 1000) + 1000) % 1000;
       },
 
       // ----- 写入：按目标时区换算，返回新的时间戳 -----
-      setFullYear(year, month, date) { return setLocal(this, 0, 3, arguments); },
-      setMonth(month, date) { return setLocal(this, 1, 2, arguments); },
-      setDate(date) { return setLocal(this, 2, 1, arguments); },
-      setHours(hours, minutes, seconds, ms) { return setLocal(this, 3, 4, arguments); },
-      setMinutes(minutes, seconds, ms) { return setLocal(this, 4, 3, arguments); },
-      setSeconds(seconds, ms) { return setLocal(this, 5, 2, arguments); },
-      setMilliseconds(ms) { return setLocal(this, 6, 1, arguments); },
+      setFullYear(year, month, date) { return setLocal(this, 0, 3, arguments, origDate.setFullYear); },
+      setMonth(month, date) { return setLocal(this, 1, 2, arguments, origDate.setMonth); },
+      setDate(date) { return setLocal(this, 2, 1, arguments, origDate.setDate); },
+      setHours(hours, minutes, seconds, ms) { return setLocal(this, 3, 4, arguments, origDate.setHours); },
+      setMinutes(minutes, seconds, ms) { return setLocal(this, 4, 3, arguments, origDate.setMinutes); },
+      setSeconds(seconds, ms) { return setLocal(this, 5, 2, arguments, origDate.setSeconds); },
+      setMilliseconds(ms) { return setLocal(this, 6, 1, arguments, origDate.setMilliseconds); },
       setYear(year) {
-        Reflect.apply(getTime, this, []); // 先校验 this 是 Date
+        readTime(this, origDate.setYear); // 先校验 this 是 Date
         let y = +year;
         const yi = Math.trunc(y);
         if (yi >= 0 && yi <= 99) y = 1900 + yi;
-        return setLocal(this, 0, 1, [y]);
+        return setLocal(this, 0, 1, [y], origDate.setYear);
       },
 
       // ----- 字符串 -----
       toString() {
-        const t = Reflect.apply(getTime, this, []);
+        const t = readTime(this, origDate.toString);
         return t !== t ? 'Invalid Date' : fullString(t);
       },
       toDateString() {
-        const t = Reflect.apply(getTime, this, []);
+        const t = readTime(this, origDate.toDateString);
         return t !== t ? 'Invalid Date' : dateString(fieldsAt(t));
       },
       toTimeString() {
-        const t = Reflect.apply(getTime, this, []);
+        const t = readTime(this, origDate.toTimeString);
         return t !== t ? 'Invalid Date' : timeString(fieldsAt(t), t);
       },
       // 交给原生实现，只在没写 timeZone 时补上目标时区（原生会处理默认的日期/时间字段）
@@ -887,8 +992,8 @@
      * 通用的本地 setter：first 是第一个参数对应的字段下标
      * （0 年 1 月 2 日 3 时 4 分 5 秒 6 毫秒），count 是最多接收几个参数。
      */
-    function setLocal(date, first, count, argv) {
-      const t = Reflect.apply(getTime, date, []); // 顺便检查 this 是不是 Date
+    function setLocal(date, first, count, argv, orig) {
+      const t = readTime(date, orig); // 顺便检查 this 是不是 Date 并复现原生报错文案
       const nums = [];
       for (let i = 0; i < count && i < argv.length; i++) nums.push(+argv[i]);
       if (argv.length === 0) nums.push(NaN);
@@ -921,6 +1026,34 @@
       parse(string) { return parseString(`${string}`); },
     };
     install(FakeDate, 'parse', wrapFn(statics.parse));
+
+    // ---------- Document.prototype.lastModified（浏览器按真实 OS 时区格式化 MM/DD/YYYY HH:MM:SS） ----------
+
+    const DocProto = win.Document && win.Document.prototype;
+    const lmDesc = DocProto && Object.getOwnPropertyDescriptor(DocProto, 'lastModified');
+    const origLastMod = lmDesc && lmDesc.get;
+    if (typeof origLastMod === 'function' && lmDesc.configurable) {
+      const holder = {
+        get lastModified() {
+          try {
+            const raw = Reflect.apply(origLastMod, this, []);
+            const m = typeof raw === 'string' && /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+            if (!m) return raw;
+            const rd = new RealDate(+m[3], +m[1] - 1, +m[2], +m[4], +m[5], +m[6]);
+            if (+m[3] < 100) Reflect.apply(origDate.setFullYear, rd, [+m[3]]);
+            const t = Reflect.apply(getTime, rd, []);
+            if (t !== t) return raw;
+            const f = fieldsAt(t);
+            return pad(f.month + 1, 2) + '/' + pad(f.day, 2) + '/' + pad(f.year, 4) + ' ' +
+              pad(f.hour, 2) + ':' + pad(f.minute, 2) + ':' + pad(f.second, 2);
+          } catch (e) { scrub(e); throw e; }
+        },
+      };
+      const get = disguise(Object.getOwnPropertyDescriptor(holder, 'lastModified').get);
+      Object.defineProperty(DocProto, 'lastModified', {
+        get, set: lmDesc.set, enumerable: lmDesc.enumerable, configurable: lmDesc.configurable,
+      });
+    }
 
     // ---------- Intl.DateTimeFormat ----------
     // 没写 timeZone 的实例直接注入目标时区，resolvedOptions().timeZone 自然就是目标时区；
@@ -986,26 +1119,59 @@
         Object.defineProperty(NavProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
       }
 
-      // Intl 构造函数：第一个参数 locales 没传或传空数组 [] 时补上 lang
-      const isDefaultLocale = (v) => v === undefined || (Array.isArray(v) && v.length === 0);
+      // 按 ECMA-402 CanonicalizeLocaleList：undefined、非 string/null 的原始值、空数组、无有效索引元素的类数组（如 {}、new Set()、[,]）
+      // 均落回系统 DefaultLocale()；必须保留 null（抛 TypeError）、string（含 '' 抛 RangeError）与 Intl.Locale 实例
+      const objToStr = Object.prototype.toString;
+      const isDefaultLocale = (v) => {
+        if (v === undefined) return true;
+        if (v === null || typeof v === 'string') return false;
+        if (typeof v !== 'object' && typeof v !== 'function') return true;
+        if (objToStr.call(v) === '[object Intl.Locale]') return false;
+        const len = Number(v.length);
+        if (!(len >= 1)) return true;
+        const n = Math.min(Math.trunc(len), 1024);
+        for (let i = 0; i < n; i++) if (i in v) return false;
+        return len <= 1024;
+      };
+      // V8 对显式传入 'en-US'/'zh-CN' 的 PluralRules 会把 resolvedOptions().locale 截成 'en'/'zh'，
+      // 而原生默认构造返回完整的 'en-US'/'zh-CN'；仅对默认构造的实例还原完整 tag
+      const defaultPlural = new WeakSet();
       for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat',
         'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
         const Native = win.Intl[name];
         if (typeof Native !== 'function') continue;
         const callable = name === 'DateTimeFormat' || name === 'NumberFormat' || name === 'Collator'; // 这三个可以不带 new
+        const isPR = name === 'PluralRules';
         const Fake = { [name]: function () {
           try {
             if (!new.target && !callable) return Reflect.apply(Native, this, arguments); // 让原生去报 "requires 'new'"
             const args = [];
             for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-            if (isDefaultLocale(args[0])) args[0] = lang;
-            return Reflect.construct(Native, args, new.target || Fake);
+            const defaulted = isDefaultLocale(args[0]);
+            if (defaulted) args[0] = lang;
+            const inst = Reflect.construct(Native, args, new.target || Fake);
+            if (isPR && defaulted) defaultPlural.add(inst);
+            return inst;
           } catch (e) { scrub(e); throw e; }
         } }[name];
         wrapConstructor(win.Intl, name, Native, Fake);
+        if (isPR) {
+          const origRO = Native.prototype.resolvedOptions;
+          if (typeof origRO === 'function') {
+            const holder = {
+              resolvedOptions() {
+                const opts = Reflect.apply(origRO, this, arguments);
+                if (defaultPlural.has(this)) opts.locale = lang;
+                return opts;
+              },
+            };
+            Object.defineProperty(holder.resolvedOptions, 'length', { value: origRO.length });
+            install(Native.prototype, 'resolvedOptions', wrapFn(holder.resolvedOptions));
+          }
+        }
       }
 
-      // toLocale* / localeCompare：第 index 个参数 locales 没传或传空数组 [] 时补上 lang
+      // toLocale* / localeCompare：第 index 个参数 locales 走默认语言时补上 lang
       function defaultLocale(proto, key, index) {
         const orig = proto && proto[key];
         if (typeof orig !== 'function') return;
@@ -1022,6 +1188,8 @@
       defaultLocale(win.Number.prototype, 'toLocaleString', 0);
       defaultLocale(win.BigInt && win.BigInt.prototype, 'toLocaleString', 0);
       defaultLocale(win.String.prototype, 'localeCompare', 1);
+      defaultLocale(win.String.prototype, 'toLocaleUpperCase', 0);
+      defaultLocale(win.String.prototype, 'toLocaleLowerCase', 0);
       const T = win.Temporal;
       if (T) {
         for (const name of ['Instant', 'ZonedDateTime', 'PlainDate', 'PlainTime', 'PlainDateTime', 'PlainYearMonth', 'PlainMonthDay', 'Duration']) {
@@ -1337,8 +1505,8 @@
     const origAtob = win.atob;
     if (typeof origCreate !== 'function' || typeof origRevoke !== 'function') return blobState || null;
     const foreign = win.Function.prototype !== Function.prototype;
-    const BlobCtor = win.Blob;
     const scrubErr = (e) => { if (shared.scrub) shared.scrub(e, win); };
+    const BlobCtor = win.Blob;
 
     // about:blank / srcdoc iframe 的 location.origin 是 'null'，win.origin 才是真实源
     const getOrigin = () => (win.origin && win.origin !== 'null') ? win.origin : (win.location && win.location.origin);

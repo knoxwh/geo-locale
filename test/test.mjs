@@ -102,23 +102,85 @@ assert.equal(zh('Function.prototype.toString.call(Intl.NumberFormat)'), 'functio
 assert.equal(zh('String(Object.getOwnPropertyDescriptor(Navigator.prototype, "language").get)'), 'function get language() { [native code] }');
 assert.equal(zh('Intl.DisplayNames.length'), 2);
 assert.equal(zh('"a".localeCompare.length'), 1);
+assert.equal(zh('"a".toLocaleUpperCase.length'), 0);
+assert.equal(zh('"a".toLocaleLowerCase.length'), 0);
+assert.equal(zh('new Intl.PluralRules().resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.PluralRules("zh-CN").resolvedOptions().locale'), new Intl.PluralRules('zh-CN').resolvedOptions().locale);
+assert.equal(zh('new Intl.DateTimeFormat({}).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat({ length: 0 }).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat(new Set()).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat(true).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat(123).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat([,]).resolvedOptions().locale'), 'zh-CN');
+assert.equal(zh('new Intl.DateTimeFormat(new Intl.Locale("de-DE")).resolvedOptions().locale'), 'de-DE');
+assert.equal(zh('try { new Intl.DateTimeFormat(null); "no" } catch (e) { e.name }'), 'TypeError');
+assert.equal(zh('try { new Intl.DateTimeFormat(""); "no" } catch (e) { e.name }'), 'RangeError');
 assert.equal(zh('try { Intl.PluralRules(); "no error" } catch (e) { e instanceof TypeError }'), true);
 assert.equal(zh('new Temporal.Instant().toLocaleString()'), '["zh-CN",null]');
 assert.equal(zh('new Temporal.Duration().toLocaleString()'), '["zh-CN",null]');
 assert.equal(zh('new Temporal.Duration().toLocaleString("en-US")'), '["en-US",null]');
+const tr = realm(null, ['tr-TR', 'tr']);
+assert.equal(tr('"i".toLocaleUpperCase()'), 'İ');
+assert.equal(tr('"i".toLocaleUpperCase({})'), 'İ');
+assert.equal(tr('"I".toLocaleLowerCase()'), 'ı');
+assert.equal(tr('"i".toLocaleUpperCase("en-US")'), 'I');
 const us = realm('America/New_York', null);
 assert.equal(us('navigator.language'), 'en-US'); // 只传时区时语言不动
 assert.equal(us('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
 const nyEn = realm('America/New_York', ['en-US', 'en']);
+assert.equal(nyEn('new Intl.PluralRules().resolvedOptions().locale'), 'en-US');
+assert.equal(nyEn('new Intl.PluralRules("en-US").resolvedOptions().locale'), new Intl.PluralRules('en-US').resolvedOptions().locale);
 assert.equal(nyEn('new Temporal.Instant().toLocaleString()'), '["en-US","America/New_York"]');
 assert.equal(nyEn('new Temporal.Instant().toLocaleString(undefined, { timeZone: "UTC" })'), '["en-US","UTC"]');
 assert.equal(nyEn('new Temporal.Duration().toLocaleString()'), '["en-US",null]');
 assert.equal(nyEn('Function.prototype.toString.call(Temporal.Instant.prototype.toLocaleString)'), 'function toLocaleString() { [native code] }');
-// Error.stack 清理与 Error.prepareStackTrace 透传（含属性顺序与冻结属性）
+// Date.prototype 错误 this 报错文案与原生一致
+for (const m of ['getYear', 'setFullYear', 'setMonth', 'setDate', 'setHours', 'setMinutes', 'setSeconds', 'setMilliseconds', 'setYear', 'toString', 'toDateString', 'toTimeString']) {
+  assert.equal(nyEn(`try { Date.prototype.${m}.call(Object.create(null)); "" } catch (e) { e.message }`),
+    `Method Date.prototype.${m} called on incompatible receiver [object Object]`, `${m} badThis 文案不符`);
+}
+// Document.prototype.lastModified（按真实 OS 时区解析再转目标时区）+ LMT 亚分钟偏移（Chrome 156+）+ 栈清理与 prepareStackTrace 防护
 {
   const c = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' }, Intl, BigInt });
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const osRef = new Date(Date.UTC(2024, 6, 15, 12, 34, 56));
+  const osStr = `${pad2(osRef.getMonth() + 1)}/${pad2(osRef.getDate())}/${osRef.getFullYear()} ${pad2(osRef.getHours())}:${pad2(osRef.getMinutes())}:${pad2(osRef.getSeconds())}`;
+  vm.runInContext(`
+    globalThis.navigator = { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' };
+    globalThis.Document = class Document {
+      get lastModified() {
+        if (!(this instanceof Document)) throw new TypeError('Illegal invocation');
+        return ${JSON.stringify(osStr)};
+      }
+    };
+    globalThis.document = new Document();
+  `, c);
   vm.runInContext(read('src/geo-locale.js'), c, { filename: 'chrome-extension://test-ext-id/src/geo-locale.js' });
   vm.runInContext(`__GEO_LOCALE_TEST__.patchRealm(globalThis, 'America/New_York', { sources: new WeakMap(), realms: new WeakSet(), extOrigin: 'chrome-extension://test-ext-id' }, ['en-US', 'en'])`, c);
+  assert.equal(vm.runInContext('document.lastModified', c), '07/15/2024 08:34:56', 'Document.prototype.lastModified 应转成目标时区');
+  assert.equal(vm.runInContext('Function.prototype.toString.call(Object.getOwnPropertyDescriptor(Document.prototype, "lastModified").get)', c), 'function get lastModified() { [native code] }');
+  // bad this 应抛 Illegal invocation 且 stack 不含扩展地址
+  const lmErr = vm.runInContext('try { Object.getOwnPropertyDescriptor(Document.prototype, "lastModified").get.call({}); null } catch (e) { e }', c);
+  assert.match(lmErr.message, /Illegal invocation/);
+  assert.equal(lmErr.stack.includes('chrome-extension://test-ext-id'), false, 'lastModified 抛错栈不应含扩展地址');
+  // Chrome 156+ LMT 亚分钟偏移：默认匹配当前引擎（Node 截断为 296），探测到原生返回小数分钟时保留精确值（296 + 2/60）
+  assert.equal(vm.runInContext('new Date(Date.UTC(1880, 0, 1, 12)).getTimezoneOffset()', c), 296);
+  {
+    const fc = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'example.com' }, Intl, BigInt });
+    vm.runInContext(`
+      const origGto = Date.prototype.getTimezoneOffset;
+      Date.prototype.getTimezoneOffset = function () {
+        if (this.getTime() === -5364619200000) return (-5364619200000 - Date.UTC(this.getFullYear(), this.getMonth(), this.getDate(), this.getHours(), this.getMinutes(), this.getSeconds(), this.getMilliseconds())) / 60000;
+        return origGto.call(this);
+      };
+      globalThis.navigator = { userAgent: 'Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36' };
+    `, fc);
+    vm.runInContext(read('src/geo-locale.js'), fc);
+    vm.runInContext(`__GEO_LOCALE_TEST__.patchRealm(globalThis, 'America/New_York', undefined, ['en-US', 'en'])`, fc);
+    const gto1880 = vm.runInContext('new Date(Date.UTC(1880, 0, 1, 12)).getTimezoneOffset()', fc);
+    assert.ok(Math.abs(gto1880 - (296 + 2 / 60)) < 1e-9, `Chrome 156+ 1880 LMT 偏移应保留小数分钟，实际=${gto1880}`);
+  }
+  // 包装函数抛错的 Error.stack 不含 chrome-extension://；存在自定义 Error.prepareStackTrace 时跳过清理以保留其返回值与 Error 属性顺序
   const dtStack = vm.runInContext('try { Date.prototype.toString.call(Object.create(null)); "" } catch (e) { e.stack }', c);
   assert.equal(dtStack.includes('chrome-extension://test-ext-id'), false, 'Date.prototype.toString 抛错栈不应含扩展地址');
   const pstRes = vm.runInContext(`(() => {
@@ -143,6 +205,22 @@ assert.equal(nyEn('Function.prototype.toString.call(Temporal.Instant.prototype.t
     return stack;
   })()`, c);
   assert.equal(frozenPst, 'FROZEN_CUSTOM');
+}
+// DIRECT + 非中文宿主子进程（America/New_York + en-US）：冬夏两季 Date.prototype.toString / toTimeString / Date() 时区全称均应转成中文
+{
+  const nyEnHost = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
+    const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname: 'www.baidu.com' }, Intl, BigInt });
+    vm.runInContext('globalThis.Navigator = class Navigator { get language() { return "en-US"; } get languages() { return ["en-US", "en"]; } }; var navigator = new Navigator();', c);
+    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/cn-domains.js')}, 'utf8'), c);
+    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/geo-locale.js')}, 'utf8'), c);
+    const run = (e) => vm.runInContext(e, c);
+    assert.match(run('new Date(Date.UTC(2024, 6, 15, 12)).toString()'), /\\(北美东部夏令时间\\)$/);
+    assert.match(run('new Date(Date.UTC(2024, 0, 15, 12)).toTimeString()'), /\\(北美东部标准时间\\)$/);
+    assert.match(run('Date()'), /\\((北美东部标准时间|北美东部夏令时间)\\)$/);
+    assert.equal(run('new Intl.PluralRules().resolvedOptions().locale'), 'zh-CN');
+  `], { env: { ...process.env, TZ: 'America/New_York', LC_ALL: 'en_US.UTF-8' }, encoding: 'utf8' });
+  assert.equal(nyEnHost.status, 0, nyEnHost.stderr);
 }
 console.log('语言补丁检查通过');
 
@@ -793,9 +871,9 @@ console.log('时区补丁检查通过');
   assert.equal(vm.runInContext('navigator.languages.join()', wEnv), 'en-US,en');
   assert.equal(vm.runInContext('Intl.DateTimeFormat().resolvedOptions().timeZone', wEnv), 'America/New_York');
   const concatFrames = concatStack.split('\n').filter(l => /^\s+at\s/.test(l));
-  assert.equal(concatFrames[0], '    at Object.getTime (<anonymous>)', 'concat 模式栈顶应为原生内置帧');
+  assert.equal(concatFrames[0], '    at Object.toString (<anonymous>)', 'concat 模式栈顶应与原生一致（内置 toString）');
   assert.match(concatFrames[1], /at userFn \(blob:https:\/\/example\.com\/concat-1:/, 'concat 模式紧接其后应直接是用户函数，不含补丁包装帧');
-  assert.equal(concatFrames.some(l => /\bpatchRealm\b/.test(l)), false, 'concat 模式不应泄漏补丁帧');
+  assert.equal(concatFrames.some(l => /\breadTime\b|\bpatchRealm\b/.test(l)), false, 'concat 模式不应泄漏补丁帧');
 
   const loaderPatch = T.buildWorkerPatchSource('America/New_York', ['en-US', 'en'], true);
   const wEnv2 = vm.createContext({
