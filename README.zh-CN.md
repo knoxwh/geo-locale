@@ -34,7 +34,8 @@ Chrome（MV3）扩展：按地区切换时区和语言，规则是 `src/geo-loca
   classic Worker 若依赖相对路径 `importScripts` 仍可能失败，可设为 `false` 关闭）；
   `challenges.cloudflare.com`（Cloudflare Turnstile）强制 Trusted Types 白名单导致无法包装其 Worker，
   已在 `manifest.json`（`exclude_matches`）与 `en-US` 请求头兜底规则中一并排除，避免验证框主线程与 Worker 语言不一致；
-  `SharedWorker`、`ServiceWorker` 和嵌套 Worker 不处理。
+  `SharedWorker`、`ServiceWorker` 和嵌套 Worker 不处理。被包装的原生方法（`Date`、`Intl`、DOM 插入钩子等）
+  抛错时，`Error.stack` 会暴露扩展脚本地址。
 - 工具栏图标按标签页变色：**蓝紫** = 已伪装，**红橙** = 直连，**琥珀** = 补丁失败，**灰色**（默认）= 没注入。不用文字角标，16px 下图案不会被挡。
   鼠标悬停可看主机名、命中规则和时区。`src/status.js`（隔离环境，所有 frame）通过 `CustomEvent` 桥接主环境脚本与 `src/background.js`：
   负责上报顶层页面状态给图标，并在 SPOOF frame 里转发后台用 `webRequest` 预检好的 CSP 判定结果。

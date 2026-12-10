@@ -43,7 +43,6 @@
   if (window.top !== window) return;
 
   let label = null;
-  let timer = null;
   const reReport = () => { if (label !== null && !document.prerendering) report(label); };
   const onPageShow = (e) => { if (e.persisted) reReport(); };
   const detach = () => {
@@ -60,28 +59,25 @@
     }
   };
 
-  const onRes = (e) => {
+  const dropStatus = () => {
+    document.removeEventListener(STATUS_RES, onRes);
+    if (label === null) detach();
+  };
+  function onRes(e) {
     if (label !== null || typeof e.detail !== 'string' || !e.detail) return;
     e.preventDefault();
     label = e.detail;
-    if (timer !== null) { clearInterval(timer); timer = null; }
     document.removeEventListener(STATUS_RES, onRes);
+    document.removeEventListener('DOMContentLoaded', dropStatus);
     reReport();
-  };
+  }
   document.addEventListener(STATUS_RES, onRes);
 
   // bfcache 恢复 / 预渲染激活时不会重跑脚本，但浏览器会重置图标，重新报一次
   window.addEventListener('pageshow', onPageShow);
   document.addEventListener('prerenderingchange', reReport, { once: true });
 
-  const ask = () => document.dispatchEvent(new CustomEvent(STATUS_REQ, { detail: '1' }));
-  ask();
-  // 主环境脚本可能比本脚本晚执行，未立刻拿到时才轮询重试；一直没回应就保持灰色
-  if (label === null) {
-    let tries = 0;
-    timer = setInterval(() => {
-      if (label !== null || ++tries > 20) { clearInterval(timer); timer = null; return; }
-      ask();
-    }, 250);
-  }
+  // 主环境脚本先跑完时会同步回 STATUS_RES；晚跑时会主动发一次 STATUS_RES，无需定时器轮询
+  document.dispatchEvent(new CustomEvent(STATUS_REQ, { detail: '1' }));
+  if (label === null) document.addEventListener('DOMContentLoaded', dropStatus, { once: true });
 })();

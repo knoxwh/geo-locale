@@ -441,9 +441,10 @@
       hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
     }));
     // patchLanguage 已在取 NativeDTF 之前运行，所以 SPOOF 模式下 dtfName(undefined) 也会自动取到 en-US，
-    // 使 Date.prototype.toString() 的时区全称与伪装语言一致（与 dtfNameEn 等价）
+    // 使 Date.prototype.toString() 的时区全称与伪装语言一致；此时复用同一个格式化器避免夏令时重复 formatToParts
     const dtfName = lazy(() => new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' }));
-    const dtfNameEn = lazy(() => new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
+    const sameEnName = !!(langs && /^en(?:-|$)/i.test(langs[0]));
+    const dtfNameEn = sameEnName ? dtfName : lazy(() => new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
 
     /** 公历日期 -> 距 1970-01-01 的天数（纯数字运算，不受 Date 范围限制；month 为 1~12） */
     function daysFromCivil(y, m, d) {
@@ -637,8 +638,9 @@
     function zoneName(t, f) {
       const ref = referenceNames();
       if (!isDaylight(t, f)) return ref.std;
-      if (t >= 0 && /Daylight|Summer/i.test(pickZoneName(dtfNameEn(), t))) {
-        return pickZoneName(dtfName(), t);
+      if (t >= 0) {
+        const en = pickZoneName(dtfNameEn(), t);
+        if (/Daylight|Summer/i.test(en)) return sameEnName ? en : pickZoneName(dtfName(), t);
       }
       return ref.dst || ref.std;
     }
@@ -878,6 +880,15 @@
         install(Now, key, disguise(holder[key]));
       }
     }
+    const InstProto = win.Temporal && win.Temporal.Instant && win.Temporal.Instant.prototype;
+    const origInstLocale = InstProto && InstProto.toLocaleString;
+    if (typeof origInstLocale === 'function') {
+      // Instant.toLocaleString 不传 timeZone 时默认取系统时区；其余 Temporal 类型不依赖系统时区
+      const holder = {
+        toLocaleString() { return Reflect.apply(origInstLocale, this, [arguments[0], withTz(arguments[1])]); },
+      };
+      install(InstProto, 'toLocaleString', disguise(holder.toLocaleString));
+    }
 
     hookToString();
 
@@ -936,6 +947,12 @@
       defaultLocale(win.Number.prototype, 'toLocaleString', 0);
       defaultLocale(win.BigInt && win.BigInt.prototype, 'toLocaleString', 0);
       defaultLocale(win.String.prototype, 'localeCompare', 1);
+      const T = win.Temporal;
+      if (T) {
+        for (const name of ['Instant', 'ZonedDateTime', 'PlainDate', 'PlainTime', 'PlainDateTime', 'PlainYearMonth', 'PlainMonthDay', 'Duration']) {
+          defaultLocale(T[name] && T[name].prototype, 'toLocaleString', 0);
+        }
+      }
     }
 
     // ---------- Function.prototype.toString：被替换的函数显示成原生 ----------
@@ -956,7 +973,7 @@
   // 五、iframe 与 Worker
   // ======================================================================
 
-  /** 给同源 iframe 补丁：getter 钩子 + MutationObserver，尽力而为 */
+  /** 给同源 iframe 补丁：getter 钩子 + 同步 DOM 插入钩子 + MutationObserver，尽力而为 */
   function hookFrames(win, tz, shared, langs, getWorkerSource, blobState) {
     const proto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
     if (!proto || shared.hooked.has(proto)) return;
@@ -994,7 +1011,63 @@
       Object.defineProperty(proto, key, { get: newGet, set: desc.set, enumerable: desc.enumerable, configurable: desc.configurable });
     }
 
-    // 2) iframe 一插入文档就补丁（about:blank 的 iframe 此时已经有 window）
+    // 2) 同步 DOM 插入钩子：避免 appendChild(iframe) 等插入后立刻读 window[window.length - 1] 绕过异步 MutationObserver；
+    //    通过 win.length 前后对比做快速路径，非 iframe 插入零遍历零分配，且不碰 innerHTML 等 TrustedHTML sink
+    const lenDesc = Object.getOwnPropertyDescriptor(win, 'length');
+    const origLenGet = lenDesc && lenDesc.get;
+    const getFrameCount = origLenGet
+      ? () => Reflect.apply(origLenGet, win, [])
+      : () => (typeof win.length === 'number' ? win.length : 0);
+    const seenWins = new WeakSet();
+    const hasIframeArg = (args, firstOnly) => {
+      const n = firstOnly ? (args.length ? 1 : 0) : args.length;
+      for (let i = 0; i < n; i++) {
+        if (args[i] && args[i].localName === 'iframe') return true;
+      }
+      return false;
+    };
+    const wrapInsert = (target, key, isReplace) => {
+      const desc = target && Object.getOwnPropertyDescriptor(target, key);
+      const orig = desc && desc.value;
+      if (typeof orig !== 'function' || (!desc.writable && !desc.configurable)) return;
+      const firstOnly = key === 'replaceChild';
+      const holder = {
+        [key]() {
+          const before = getFrameCount();
+          const ret = Reflect.apply(orig, this, arguments);
+          try {
+            const after = getFrameCount();
+            if (after > before || (isReplace && after > 0 && hasIframeArg(arguments, firstOnly))) {
+              for (let i = 0; i < after; i++) {
+                const w = win[i];
+                if (w && !seenWins.has(w)) {
+                  seenWins.add(w);
+                  patchWindow(w);
+                }
+              }
+            }
+          } catch (e) { /* 补丁检查失败不影响页面 DOM 操作 */ }
+          return ret;
+        },
+      };
+      const fn = holder[key];
+      Object.defineProperty(fn, 'length', { value: orig.length });
+      if (foreign) Object.setPrototypeOf(fn, win.Function.prototype);
+      shared.sources.set(fn, 'function ' + key + '() { [native code] }');
+      Object.defineProperty(target, key, {
+        value: fn, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable,
+      });
+    };
+    const NodeProto = win.Node && win.Node.prototype;
+    for (const [k, rep] of [['appendChild', false], ['insertBefore', false], ['replaceChild', true]]) {
+      wrapInsert(NodeProto, k, rep);
+    }
+    const ElemProto = win.Element && win.Element.prototype;
+    for (const [k, rep] of [['append', false], ['prepend', false], ['before', false], ['after', false], ['replaceWith', true], ['insertAdjacentElement', false]]) {
+      wrapInsert(ElemProto, k, rep);
+    }
+
+    // 3) iframe 插入文档兜底（覆盖 innerHTML / 解析期插入等，about:blank 此时已有 window）
     const getCW = (f) => (origContentWindowGet ? Reflect.apply(origContentWindowGet, f, []) : f.contentWindow);
     const scan = (node) => {
       if (!node || node.nodeType !== 1) return;
@@ -1083,9 +1156,10 @@
   /** 包装 Worker 构造函数：按 CSP 能力将同源与 blob: 脚本用 Blob 包一层，先跑补丁再加载原脚本 */
   function hookWorkers(win, shared, getPatchSource, blobState) {
     const RealWorker = win.Worker;
+    const wProto = RealWorker && RealWorker.prototype;
     const URLCtor = win.URL;
-    if (typeof RealWorker !== 'function' || !URLCtor || shared.hooked.has(RealWorker)) return blobState || null;
-    shared.hooked.add(RealWorker);
+    if (typeof RealWorker !== 'function' || !wProto || !URLCtor || shared.hooked.has(wProto)) return blobState || null;
+    shared.hooked.add(wProto);
 
     const origCreate = URLCtor.createObjectURL;
     const origRevoke = URLCtor.revokeObjectURL;
@@ -1325,9 +1399,9 @@
   //    Worker 里再创建的嵌套 Worker 也不处理。
   // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame
   //    里按它自己的域名再跑一次本脚本（manifest 里 all_frames: true，默认会跑）。
-  //    动态创建的 about:blank / srcdoc iframe 靠 MutationObserver 与 contentWindow getter 尽力补，
-  //    iframe 里的内联脚本如果在补丁之前就执行，仍可能读到真实时区；window.open 弹出的窗口、
-  //    window.frames[i] 直接取到的 iframe 窗口不一定来得及补。
+  //    动态创建的 about:blank / srcdoc iframe 靠同步 DOM 插入钩子、contentWindow getter 与 MutationObserver 补，
+  //    但 innerHTML / insertAdjacentHTML 同步插入后立刻读 window.frames[i]、sandbox="allow-scripts" 匿名沙箱 iframe 及
+  //    window.open 弹出的空白窗口不一定覆盖。
   // 3. Function.prototype.toString 伪装：
   //    被替换的函数在 toString / Function.prototype.toString.call 下显示 "function xxx() { [native code] }"，
   //    name、length、没有 prototype、不能 new、属性描述符都和原生一致，能骗过常见的简单检测。

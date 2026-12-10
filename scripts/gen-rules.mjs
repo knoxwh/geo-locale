@@ -4,7 +4,7 @@
 // 2. 生成 rules/accept-language.json（declarativeNetRequest 静态规则，不进 git）：
 //    请求的域名命中「国内域名表 + src/user-rules.js 和 src/geo-locale.js 里手写的 DIRECT 规则」时，
 //    把 Accept-Language 改成 zh-CN；其余请求（兜底的最低优先级一条）改成 en-US，
-//    但 IP 地址和单标签主机名除外（见 FOREIGN_HOST_RE），它们保持浏览器自己的值。
+//    但 IP 地址、单标签主机名（见 FOREIGN_HOST_RE）与 EXCLUDED_DOMAINS 除外，它们保持浏览器自己的值。
 //    requestDomains / excludedRequestDomains 同时匹配子域：
 //    - DOMAIN-SUFFIX 与单 IP 的 DIRECT / SPOOF 按规则顺序分段生成（前置 SPOOF 只排除其后的 DIRECT）；
 //    - 精确 DOMAIN 的 DIRECT 也会连带子域；精确 DOMAIN 的 SPOOF 不写入排除列表（避免误伤全部子域）；

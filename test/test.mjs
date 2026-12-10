@@ -73,7 +73,11 @@ function realm(tz, langs) {
       get language() { if (!(this instanceof Navigator)) throw new TypeError('Illegal invocation'); return 'en-US'; }
       get languages() { if (!(this instanceof Navigator)) throw new TypeError('Illegal invocation'); return ['en-US', 'en']; }
     };
-    var navigator = new Navigator();`, c);
+    var navigator = new Navigator();
+    globalThis.Temporal = {
+      Instant: class Instant { toLocaleString(loc, opts) { return JSON.stringify([loc, opts && opts.timeZone]); } },
+      Duration: class Duration { toLocaleString(loc, opts) { return JSON.stringify([loc, opts && opts.timeZone]); } },
+    };`, c);
   vm.runInContext(read('src/geo-locale.js'), c);
   vm.runInContext(`__GEO_LOCALE_TEST__.patchRealm(globalThis, ${JSON.stringify(tz)}, undefined, ${JSON.stringify(langs)})`, c);
   return (expr) => vm.runInContext(expr, c);
@@ -99,9 +103,17 @@ assert.equal(zh('String(Object.getOwnPropertyDescriptor(Navigator.prototype, "la
 assert.equal(zh('Intl.DisplayNames.length'), 2);
 assert.equal(zh('"a".localeCompare.length'), 1);
 assert.equal(zh('try { Intl.PluralRules(); "no error" } catch (e) { e instanceof TypeError }'), true);
+assert.equal(zh('new Temporal.Instant().toLocaleString()'), '["zh-CN",null]');
+assert.equal(zh('new Temporal.Duration().toLocaleString()'), '["zh-CN",null]');
+assert.equal(zh('new Temporal.Duration().toLocaleString("en-US")'), '["en-US",null]');
 const us = realm('America/New_York', null);
 assert.equal(us('navigator.language'), 'en-US'); // 只传时区时语言不动
 assert.equal(us('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
+const nyEn = realm('America/New_York', ['en-US', 'en']);
+assert.equal(nyEn('new Temporal.Instant().toLocaleString()'), '["en-US","America/New_York"]');
+assert.equal(nyEn('new Temporal.Instant().toLocaleString(undefined, { timeZone: "UTC" })'), '["en-US","UTC"]');
+assert.equal(nyEn('new Temporal.Duration().toLocaleString()'), '["en-US",null]');
+assert.equal(nyEn('Function.prototype.toString.call(Temporal.Instant.prototype.toLocaleString)'), 'function toLocaleString() { [native code] }');
 console.log('语言补丁检查通过');
 
 // 整体安装（不带 noInstall）：用「系统是中文」的 navigator 模拟，SPOOF 要同时得到美国时区和 en-US，DIRECT 只改语言
@@ -224,19 +236,45 @@ console.log('时区补丁检查通过');
   blankWin.Blob = class Blob { constructor(parts, opts) { this.text = parts.join(''); this.type = opts?.type; } };
   blankWin.URL = Object.assign(class extends URL {}, { createObjectURL: () => 'blob:https://example.com/x', revokeObjectURL() {} });
   blankWin.Worker = class Worker { constructor(u) { blankProbeCount++; this.url = u; } };
+  const frames = [];
+  Object.defineProperty(topWin, 'length', { get: () => frames.length, configurable: true });
+  topWin.Node = class Node {
+    appendChild(child) {
+      if (child && child._win) { topWin[frames.length] = child._win; frames.push(child._win); }
+      return child;
+    }
+    replaceChild(next, prev) {
+      const i = frames.indexOf(prev._win);
+      if (i >= 0 && next && next._win) { frames[i] = next._win; topWin[i] = next._win; }
+      return prev;
+    }
+  };
+  topWin.Element = class Element extends topWin.Node {
+    replaceWith(next) {
+      this.isConnected = false; // 模拟原生 replaceWith 执行后 this 脱离文档
+      const i = frames.indexOf(this._win);
+      if (i >= 0 && next && next._win) { frames[i] = next._win; topWin[i] = next._win; }
+    }
+  };
   let curWin = blankWin;
   topWin.HTMLIFrameElement = class HTMLIFrameElement { get contentWindow() { return curWin; } };
   const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
+  topCtx.__GEO_LOCALE_TEST__.patchRealm(topWin, 'America/New_York', shared, ['en-US', 'en']);
   const origBlankWorker = blankWin.Worker;
   const parentMetas = [];
   const parentBlobState = { caps: 7, doc: { querySelectorAll: () => parentMetas.map(c => ({ getAttribute: () => c })) } };
-  topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, null, () => '/*P*/\n', parentBlobState);
+  topCtx.__GEO_LOCALE_TEST__.hookFrames(topWin, 'America/New_York', shared, ['en-US', 'en'], () => '/*P*/\n', parentBlobState);
   const iframe = new topWin.HTMLIFrameElement();
   const origBlankDate = blankWin.Date;
   const origSubDate = subWin.Date;
   assert.equal(iframe.contentWindow, blankWin);
   assert.notEqual(blankWin.Date, origBlankDate, 'about:blank iframe 应被补丁');
   assert.notEqual(blankWin.Worker, origBlankWorker, 'about:blank iframe 应同步挂上 hookWorkers');
+  const wrappedBlankWorker = blankWin.Worker;
+  const wrappedBlankCreate = blankWin.URL.createObjectURL;
+  assert.equal(iframe.contentWindow, blankWin);
+  assert.equal(blankWin.Worker, wrappedBlankWorker, '重复访问 contentWindow 不应重复包裹 Worker');
+  assert.equal(blankWin.URL.createObjectURL, wrappedBlankCreate, '重复访问 contentWindow 不应重复包裹 URL.createObjectURL');
   assert.equal(blankProbeCount, 0, 'about:blank iframe 复用父级 CSP 状态，不应构造额外 Worker');
   const bw = new blankWin.Worker('/w.js');
   assert.equal(bw.url, 'blob:https://example.com/x', 'about:blank 下应通过 win.origin 识别同源 Worker');
@@ -246,6 +284,47 @@ console.log('时区补丁检查通过');
   curWin = subWin;
   assert.equal(iframe.contentWindow, subWin);
   assert.equal(subWin.Date, origSubDate, '已有 hostname 的 iframe 不应被父页二次补丁');
+
+  // 同步 DOM 插入（不经过 contentWindow getter）：appendChild / replaceChild / replaceWith 均应立即补丁
+  assert.equal(topWin.Node.prototype.appendChild.length, 1);
+  assert.equal(topWin.Node.prototype.replaceChild.length, 2);
+  assert.equal(topWin.Function.prototype.toString.call(topWin.Node.prototype.appendChild), 'function appendChild() { [native code] }');
+  assert.equal(topWin.Function.prototype.toString.call(topWin.Element.prototype.replaceWith), 'function replaceWith() { [native code] }');
+  const hostEl = Object.assign(new topWin.Element(), { isConnected: true });
+  const wSync1 = makeWin(''), origD1 = wSync1.Date;
+  const f1 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync1, isConnected: true });
+  hostEl.appendChild(f1);
+  assert.notEqual(topWin[0].Date, origD1, 'appendChild 后同步读 window[0] 应已补丁');
+  const wSync2 = makeWin(''), origD2 = wSync2.Date;
+  const f2 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync2, isConnected: true });
+  hostEl.replaceChild(f2, f1);
+  assert.notEqual(topWin[0].Date, origD2, 'replaceChild 替换同数量 iframe 后应已补丁');
+  const wSync3 = makeWin(''), origD3 = wSync3.Date;
+  const f3 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync3, isConnected: true });
+  f2.replaceWith(f3);
+  assert.notEqual(topWin[0].Date, origD3, 'replaceWith 后即使 this 已脱离文档，新 iframe 也应已补丁');
+
+  // 性能回归保护：非 iframe 替换与 replaceChild 移除旧 iframe 均不扫描 window[i]；已处理 window 由 WeakSet 跳过
+  let xoHits = 0;
+  const xoWin = { get location() { xoHits++; throw new Error('SecurityError'); } };
+  topWin[frames.length] = xoWin;
+  frames.push(xoWin);
+  const span1 = Object.assign(new topWin.Element(), { localName: 'span', isConnected: true });
+  const span2 = Object.assign(new topWin.Element(), { localName: 'span', isConnected: true });
+  span1.replaceWith(span2);
+  assert.equal(xoHits, 0, '非 iframe 的 replaceWith 不应扫描现有 frames');
+  hostEl.replaceChild(span2, f3);
+  assert.equal(xoHits, 0, 'replaceChild 仅旧节点为 iframe 时不应扫描现有 frames');
+  const wSync4 = makeWin(''), origD4 = wSync4.Date;
+  const f4 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync4, isConnected: true });
+  f3.replaceWith(f4);
+  assert.notEqual(wSync4.Date, origD4, 'replaceWith 插入新 iframe 应立即补丁');
+  assert.equal(xoHits, 1, '首次扫描应记录已见跨域 window');
+  const wSync5 = makeWin(''), origD5 = wSync5.Date;
+  const f5 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync5, isConnected: true });
+  f4.replaceWith(f5);
+  assert.notEqual(wSync5.Date, origD5, '连续替换 iframe 仍应补丁新 window');
+  assert.equal(xoHits, 1, '已见跨域 window 应由 WeakSet 跳过，不再重复触发 SecurityError');
   console.log('hookFrames 检查通过');
 }
 
@@ -584,14 +663,6 @@ console.log('时区补丁检查通过');
   assert.equal(dnrAcceptLanguage(rs1, 'https://cloudflare.com/'), EN);
   assert.equal(rs1.some(r => (r.condition.excludedRequestDomains || []).includes('claude.ai')), false);
 
-  // manifest.json：两条 content_scripts 均排除 Cloudflare Turnstile，避免帧内主线程与 Worker 语言不一致
-  const manifest = JSON.parse(read('manifest.json'));
-  assert.equal(manifest.content_scripts.length, 2);
-  for (const cs of manifest.content_scripts) {
-    assert.equal(Array.isArray(cs.exclude_matches) && cs.exclude_matches.includes('*://*.challenges.cloudflare.com/*'), true,
-      `${cs.js.join(',')} 应排除 challenges.cloudflare.com`);
-  }
-
   // 2. 顺序：先 DIRECT 子域、后 SPOOF 父域 → 子域保留 zh-CN，父域其余子域落到 en-US 兜底
   const rs2 = buildRuleset(collectRuleGroups(null, [
     'DOMAIN-SUFFIX,a.foo.cn,DIRECT',
@@ -639,6 +710,16 @@ console.log('时区补丁检查通过');
     assert.equal(enRe.test(u), false, u);
   }
   console.log('gen-rules 顺序分段与覆盖检查通过');
+}
+
+// manifest.json：两条 content_scripts 均排除 Cloudflare Turnstile，避免帧内主线程与 Worker 语言不一致
+{
+  const manifest = JSON.parse(read('manifest.json'));
+  assert.equal(manifest.content_scripts.length, 2);
+  for (const cs of manifest.content_scripts) {
+    assert.equal(Array.isArray(cs.exclude_matches) && cs.exclude_matches.includes('*://*.challenges.cloudflare.com/*'), true,
+      `${cs.js.join(',')} 应排除 challenges.cloudflare.com`);
+  }
 }
 
 // background.js：documentLifecycle 过滤、仅忽略标签页已关闭错误、webRequest CSP 预检与清理
@@ -739,7 +820,7 @@ console.log('时区补丁检查通过');
     sendMessage: (m) => { sent.push(m); return Promise.resolve(m && m.type === 'worker-csp' ? 3 : undefined); },
   };
   const sCtx = vm.createContext({
-    window: win, document: doc, chrome: { runtime }, CustomEvent: MockCE, setInterval, clearInterval,
+    window: win, document: doc, chrome: { runtime }, CustomEvent: MockCE,
   });
   let receivedCsp = null;
   doc.addEventListener('v8m2qk7r.q', () => doc.dispatchEvent(new MockCE('v8m2qk7r.r', { detail: '🇺🇸 ok' })));
@@ -766,7 +847,7 @@ console.log('时区补丁检查通过');
   const subWin = Object.assign(mkTarget(), { top: win });
   const subDoc = mkTarget();
   const subCtx = vm.createContext({
-    window: subWin, document: subDoc, CustomEvent: MockCE, setInterval, clearInterval,
+    window: subWin, document: subDoc, CustomEvent: MockCE,
     chrome: { runtime: { id: 'ext-id', sendMessage: (m) => { subSent.push(m); return Promise.resolve(7); } } },
   });
   vm.runInContext(read('src/status.js'), subCtx);
@@ -782,7 +863,7 @@ console.log('时区补丁检查通过');
   const nullWin = Object.assign(mkTarget(), { top: win });
   const nullDoc = mkTarget();
   const nullCtx = vm.createContext({
-    window: nullWin, document: nullDoc, CustomEvent: MockCE, setInterval, clearInterval,
+    window: nullWin, document: nullDoc, CustomEvent: MockCE,
     chrome: { runtime: { id: 'ext-id', sendMessage: () => Promise.resolve(null) } },
   });
   let nullRes = 'unset';
@@ -791,6 +872,33 @@ console.log('时区补丁检查通过');
   vm.runInContext(read('src/status.js'), nullCtx);
   await flush();
   assert.equal(nullRes, '', '后台返回 null 时应派发空串 CSP_RES');
+
+  // 顶层 ISOLATED 先运行（无定时器）：后到 STATUS_RES 应正常上报；若始终未收到则在 DOMContentLoaded 摘除监听
+  const lateSent = [];
+  const lateWin = mkTarget();
+  lateWin.top = lateWin;
+  const lateDoc = Object.assign(mkTarget(), { prerendering: false });
+  vm.runInContext(read('src/status.js'), vm.createContext({
+    window: lateWin, document: lateDoc, CustomEvent: MockCE,
+    chrome: { runtime: { id: 'ext-id', sendMessage: (m) => { lateSent.push(m); return Promise.resolve(); } } },
+  }));
+  assert.equal(lateSent.length, 0);
+  assert.equal(lateDoc._map.get('DOMContentLoaded').size, 2);
+  lateDoc.dispatchEvent(new MockCE('v8m2qk7r.r', { detail: '🇨🇳 late', cancelable: true }));
+  assert.deepEqual(lateSent, ['🇨🇳 late']);
+  assert.equal((lateDoc._map.get('v8m2qk7r.r') || new Set()).size, 0, '收到状态后应清理 STATUS_RES 监听');
+  assert.equal(lateDoc._map.get('DOMContentLoaded').size, 1, '收到状态后应清理 dropStatus 监听，仅保留 DIRECT 的 dropCspReq');
+
+  const deadWin = mkTarget();
+  deadWin.top = deadWin;
+  const deadDoc = Object.assign(mkTarget(), { prerendering: false });
+  vm.runInContext(read('src/status.js'), vm.createContext({
+    window: deadWin, document: deadDoc, CustomEvent: MockCE,
+    chrome: { runtime: { id: 'ext-id', sendMessage: () => Promise.resolve() } },
+  }));
+  deadDoc.dispatchEvent({ type: 'DOMContentLoaded' });
+  assert.equal((deadDoc._map.get('v8m2qk7r.r') || new Set()).size, 0);
+  assert.equal((deadWin._map.get('pageshow') || new Set()).size, 0, '未注入页面在 DOMContentLoaded 后应清理监听');
   console.log('status.js 生命周期重报与 CSP 桥接检查通过');
 }
 
