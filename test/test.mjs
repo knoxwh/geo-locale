@@ -244,14 +244,37 @@ console.log('时区补丁检查通过');
       return child;
     }
     replaceChild(next, prev) {
+      if (prev && prev._wins) {
+        for (const w of prev._wins) { const j = frames.indexOf(w); if (j >= 0) frames.splice(j, 1); }
+        if (next && next._win) frames.push(next._win);
+        for (let k = 0; k < frames.length; k++) topWin[k] = frames[k];
+        return prev;
+      }
       const i = frames.indexOf(prev._win);
       if (i >= 0 && next && next._win) { frames[i] = next._win; topWin[i] = next._win; }
       return prev;
     }
   };
+  const htmlWins = []; // 模拟原生 HTML 写入：值里含 iframe 时追加下一个 window
+  let lastHtml;
+  const writeHtml = (v) => {
+    lastHtml = v;
+    if (String(v).includes('<iframe') && htmlWins.length) { const w = htmlWins.shift(); topWin[frames.length] = w; frames.push(w); }
+  };
   topWin.Element = class Element extends topWin.Node {
+    insertAdjacentHTML(position, html) { writeHtml(html); }
+    get innerHTML() { return 'inner'; }
+    set innerHTML(v) { writeHtml(v); }
+    get outerHTML() { return 'outer'; }
+    set outerHTML(v) { writeHtml(v); }
     replaceWith(next) {
       this.isConnected = false; // 模拟原生 replaceWith 执行后 this 脱离文档
+      if (this._wins) {
+        for (const w of this._wins) { const j = frames.indexOf(w); if (j >= 0) frames.splice(j, 1); }
+        if (next && next._win) frames.push(next._win);
+        for (let k = 0; k < frames.length; k++) topWin[k] = frames[k];
+        return;
+      }
       const i = frames.indexOf(this._win);
       if (i >= 0 && next && next._win) { frames[i] = next._win; topWin[i] = next._win; }
     }
@@ -303,6 +326,20 @@ console.log('时区补丁检查通过');
   const f3 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wSync3, isConnected: true });
   f2.replaceWith(f3);
   assert.notEqual(topWin[0].Date, origD3, 'replaceWith 后即使 this 已脱离文档，新 iframe 也应已补丁');
+  // 2 个 iframe 换成 1 个（before > after）：replaceChild 与 replaceWith 均应同步补丁新 iframe
+  const wA = makeWin(''), wB = makeWin(''), wRep1 = makeWin(''), origRep1 = wRep1.Date;
+  hostEl.appendChild(Object.assign(new topWin.Element(), { localName: 'iframe', _win: wA }));
+  hostEl.appendChild(Object.assign(new topWin.Element(), { localName: 'iframe', _win: wB }));
+  const box2 = Object.assign(new topWin.Element(), { localName: 'div', _wins: [wA, wB] });
+  const fRep1 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wRep1 });
+  hostEl.replaceChild(fRep1, box2);
+  assert.notEqual(wRep1.Date, origRep1, 'replaceChild 2 换 1 后新 iframe 应已补丁');
+  const wC = makeWin(''), wRep2 = makeWin(''), origRep2 = wRep2.Date;
+  hostEl.appendChild(Object.assign(new topWin.Element(), { localName: 'iframe', _win: wC }));
+  const box3 = Object.assign(new topWin.Element(), { localName: 'div', _wins: [wRep1, wC] });
+  const fRep2 = Object.assign(new topWin.Element(), { localName: 'iframe', _win: wRep2 });
+  box3.replaceWith(fRep2);
+  assert.notEqual(wRep2.Date, origRep2, 'replaceWith 2 换 1 后新 iframe 应已补丁');
 
   // 性能回归保护：非 iframe 替换与 replaceChild 移除旧 iframe 均不扫描 window[i]；已处理 window 由 WeakSet 跳过
   let xoHits = 0;
@@ -325,6 +362,105 @@ console.log('时区补丁检查通过');
   f4.replaceWith(f5);
   assert.notEqual(wSync5.Date, origD5, '连续替换 iframe 仍应补丁新 window');
   assert.equal(xoHits, 1, '已见跨域 window 应由 WeakSet 跳过，不再重复触发 SecurityError');
+
+  // HTML 字符串写入：insertAdjacentHTML、innerHTML / outerHTML setter 在 frame 数增加时同步补丁，值原样透传
+  const EP = topWin.Element.prototype;
+  const fnStr = (f) => topWin.Function.prototype.toString.call(f);
+  assert.equal(EP.insertAdjacentHTML.length, 2);
+  assert.equal(fnStr(EP.insertAdjacentHTML), 'function insertAdjacentHTML() { [native code] }');
+  for (const key of ['innerHTML', 'outerHTML']) {
+    const d = Object.getOwnPropertyDescriptor(EP, key);
+    assert.equal(d.set.name, 'set ' + key);
+    assert.equal(d.set.length, 1);
+    assert.equal(fnStr(d.set), 'function set ' + key + '() { [native code] }');
+    assert.equal(d.configurable, true);
+    assert.equal(d.enumerable, false);
+    assert.ok(!Object.prototype.hasOwnProperty.call(d.set, 'prototype'), key + ' setter 不应有 prototype');
+    assert.equal(fnStr(d.get), 'get ' + key + '() { return \'' + key.slice(0, 5) + '\'; }', key + ' getter 应保留原函数');
+  }
+  const htmlEl = Object.assign(new topWin.Element(), { localName: 'div', isConnected: true });
+  for (const [label, write] of [
+    ['insertAdjacentHTML', (v) => htmlEl.insertAdjacentHTML('beforeend', v)],
+    ['innerHTML', (v) => { htmlEl.innerHTML = v; }],
+    ['outerHTML', (v) => { htmlEl.outerHTML = v; }],
+  ]) {
+    const w = makeWin(''), origD = w.Date;
+    htmlWins.push(w);
+    const trusted = { toString: () => '<iframe></iframe>' }; // 模拟 TrustedHTML：对象应原样交给原生
+    write(trusted);
+    assert.equal(lastHtml, trusted, label + ' 应原样透传值');
+    assert.notEqual(w.Date, origD, label + ' 插入 iframe 后同步读 window[n] 应已补丁');
+  }
+  let xoHits2 = 0;
+  const xoWin2 = { get location() { xoHits2++; throw new Error('SecurityError'); } };
+  topWin[frames.length] = xoWin2;
+  frames.push(xoWin2);
+  htmlEl.innerHTML = '<p>x</p>';
+  htmlEl.outerHTML = '<div>x</div>';
+  htmlEl.insertAdjacentHTML('beforeend', '<b>y</b>');
+  assert.equal(xoHits2, 0, '不含 iframe 的 HTML 写入不应扫描现有 frames');
+
+  // 同源初始 about:blank 导航复用 Window 时，子帧再次执行 geo-locale.js 不应二次补丁，且新 document 挂上 MutationObserver
+  {
+    const winListeners = new Map();
+    const makeEvtWin = () => ({
+      addEventListener(type, fn, opts) { (winListeners.get(type) || winListeners.set(type, []).get(type)).push({ fn, capture: !!(opts && opts.capture) }); },
+      dispatchEvent(ev) {
+        for (const item of (winListeners.get(ev.type) || []).slice()) {
+          item.fn(ev);
+          if (ev._stopped) break;
+        }
+        return !ev.defaultPrevented;
+      },
+    });
+    const observedDocs = [];
+    class MockCE {
+      constructor(type, init = {}) { this.type = type; this.detail = init.detail; this.cancelable = !!init.cancelable; this.defaultPrevented = false; this._stopped = false; }
+      preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+      stopImmediatePropagation() { this._stopped = true; }
+    }
+    const childCtx = vm.createContext({
+      console, Intl, BigInt, location: { hostname: '', origin: 'null' }, CustomEvent: MockCE,
+      document: { documentElement: null, dispatchEvent: () => true, addEventListener() {} },
+      HTMLIFrameElement: class HTMLIFrameElement { get contentWindow() { return null; } },
+      MutationObserver: class MutationObserver { observe(d) { observedDocs.push(d); } },
+      navigator: { language: 'zh-CN', languages: ['zh-CN'] },
+    });
+    const childWin = vm.runInContext('globalThis', childCtx);
+    const parentEvts = makeEvtWin();
+    const parentCtx = vm.createContext({
+      console, Intl, BigInt, location: { hostname: 'example.com', origin: 'https://example.com' },
+      origin: 'https://example.com', CustomEvent: MockCE,
+      document: { baseURI: 'https://example.com/', documentElement: null, dispatchEvent: () => true, addEventListener() {} },
+      HTMLIFrameElement: class HTMLIFrameElement { get contentWindow() { return childWin; } },
+      MutationObserver: class MutationObserver { observe() {} },
+      navigator: { language: 'zh-CN', languages: ['zh-CN'] },
+      addEventListener: parentEvts.addEventListener, dispatchEvent: parentEvts.dispatchEvent,
+    });
+    vm.runInContext('globalThis.window = globalThis; globalThis.top = globalThis; globalThis.parent = globalThis;', parentCtx);
+    vm.runInContext(read('src/geo-locale.js'), parentCtx);
+    // 父页通过 contentWindow 补丁初始 about:blank 子帧
+    const parentWin = vm.runInContext('globalThis', parentCtx);
+    assert.equal(new parentWin.HTMLIFrameElement().contentWindow, childWin);
+    const patchedDate = childWin.Date;
+    const patchedToString = childWin.Date.prototype.toString;
+    // 页面脚本事后监听认领事件不应收到（扩展已用 capture + stopImmediatePropagation 截断）
+    let pageSawClaim = 0;
+    parentWin.addEventListener('v8m2qk7r.rs', () => { pageSawClaim++; });
+    assert.equal(winListeners.get('v8m2qk7r.rs')[0].capture, true, '认领监听应注册为 capture');
+    // 子帧同源导航复用同一 Window：hostname 变为 example.com，document 换新，脚本再次注入
+    const newDoc = { documentElement: null, dispatchEvent: () => true, addEventListener() {} };
+    childWin.location = { hostname: 'example.com', origin: 'https://example.com' };
+    childWin.document = newDoc;
+    childWin.window = childWin;
+    childWin.parent = parentWin;
+    childWin.top = parentWin;
+    vm.runInContext(read('src/geo-locale.js'), childCtx);
+    assert.equal(pageSawClaim, 0, '页面监听不应收到 v8m2qk7r.rs 认领事件');
+    assert.equal(childWin.Date, patchedDate, '复用 Window 的同源子帧不应二次包裹 Date');
+    assert.equal(childWin.Date.prototype.toString, patchedToString, '复用 Window 的同源子帧不应二次包裹 Date.prototype.toString');
+    assert.equal(observedDocs.includes(newDoc), true, '复用 Window 的同源子帧新 document 应由祖先挂上 MutationObserver');
+  }
   console.log('hookFrames 检查通过');
 }
 

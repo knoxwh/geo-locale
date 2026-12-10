@@ -1012,7 +1012,7 @@
     }
 
     // 2) 同步 DOM 插入钩子：避免 appendChild(iframe) 等插入后立刻读 window[window.length - 1] 绕过异步 MutationObserver；
-    //    通过 win.length 前后对比做快速路径，非 iframe 插入零遍历零分配，且不碰 innerHTML 等 TrustedHTML sink
+    //    通过 win.length 前后对比做快速路径，非 iframe 插入零遍历零分配
     const lenDesc = Object.getOwnPropertyDescriptor(win, 'length');
     const origLenGet = lenDesc && lenDesc.get;
     const getFrameCount = origLenGet
@@ -1026,6 +1026,15 @@
       }
       return false;
     };
+    const patchFrames = (count) => {
+      for (let i = 0; i < count; i++) {
+        const w = win[i];
+        if (w && !seenWins.has(w)) {
+          seenWins.add(w);
+          patchWindow(w);
+        }
+      }
+    };
     const wrapInsert = (target, key, isReplace) => {
       const desc = target && Object.getOwnPropertyDescriptor(target, key);
       const orig = desc && desc.value;
@@ -1037,15 +1046,7 @@
           const ret = Reflect.apply(orig, this, arguments);
           try {
             const after = getFrameCount();
-            if (after > before || (isReplace && after > 0 && hasIframeArg(arguments, firstOnly))) {
-              for (let i = 0; i < after; i++) {
-                const w = win[i];
-                if (w && !seenWins.has(w)) {
-                  seenWins.add(w);
-                  patchWindow(w);
-                }
-              }
-            }
+            if (after > before || (isReplace && after > 0 && hasIframeArg(arguments, firstOnly))) patchFrames(after);
           } catch (e) { /* 补丁检查失败不影响页面 DOM 操作 */ }
           return ret;
         },
@@ -1063,11 +1064,34 @@
       wrapInsert(NodeProto, k, rep);
     }
     const ElemProto = win.Element && win.Element.prototype;
-    for (const [k, rep] of [['append', false], ['prepend', false], ['before', false], ['after', false], ['replaceWith', true], ['insertAdjacentElement', false]]) {
+    for (const [k, rep] of [['append', false], ['prepend', false], ['before', false], ['after', false], ['replaceWith', true], ['insertAdjacentElement', false], ['insertAdjacentHTML', false]]) {
       wrapInsert(ElemProto, k, rep);
     }
+    // HTML 字符串写入：innerHTML / outerHTML 的 setter 只在 frame 数增加时同步补丁；值（含 TrustedHTML）原样交给原生，不解析字符串。
+    // 等量替换（原有 1 个 iframe 又被替换成 1 个）不增加 frame 数，仍靠下面的 MutationObserver
+    const wrapHtmlSetter = (target, key) => {
+      const desc = target && Object.getOwnPropertyDescriptor(target, key);
+      const origSet = desc && desc.set;
+      if (typeof origSet !== 'function' || !desc.configurable) return;
+      const holder = {
+        set [key](v) {
+          const before = getFrameCount();
+          Reflect.apply(origSet, this, arguments);
+          try {
+            const after = getFrameCount();
+            if (after > before) patchFrames(after);
+          } catch (e) { /* 补丁检查失败不影响页面 DOM 操作 */ }
+        },
+      };
+      const newSet = Object.getOwnPropertyDescriptor(holder, key).set; // name 为 'set innerHTML'
+      if (foreign) Object.setPrototypeOf(newSet, win.Function.prototype);
+      shared.sources.set(newSet, 'function ' + newSet.name + '() { [native code] }');
+      Object.defineProperty(target, key, { get: desc.get, set: newSet, enumerable: desc.enumerable, configurable: desc.configurable });
+    };
+    wrapHtmlSetter(ElemProto, 'innerHTML');
+    wrapHtmlSetter(ElemProto, 'outerHTML');
 
-    // 3) iframe 插入文档兜底（覆盖 innerHTML / 解析期插入等，about:blank 此时已有 window）
+    // 3) iframe 插入文档兜底（覆盖等量替换、ShadowRoot.innerHTML、解析期插入等，about:blank 此时已有 window）
     const getCW = (f) => (origContentWindowGet ? Reflect.apply(origContentWindowGet, f, []) : f.contentWindow);
     const scan = (node) => {
       if (!node || node.nodeType !== 1) return;
@@ -1075,13 +1099,19 @@
       if (!node.firstElementChild || !node.getElementsByTagName) return;
       for (const f of node.getElementsByTagName('iframe')) patchWindow(getCW(f));
     };
-    try {
-      const doc = win.document;
-      new win.MutationObserver((records) => {
-        for (const r of records) for (const n of r.addedNodes) scan(n);
-      }).observe(doc, { childList: true, subtree: true });
-      scan(doc.documentElement);
-    } catch (e) { /* 文档不可用，跳过 */ }
+    const observeDoc = (doc) => {
+      try {
+        new win.MutationObserver((records) => {
+          for (const r of records) for (const n of r.addedNodes) scan(n);
+        }).observe(doc, { childList: true, subtree: true });
+        scan(doc.documentElement);
+      } catch (e) { /* 文档不可用，跳过 */ }
+    };
+    observeDoc(win.document);
+    // 浏览器把初始 about:blank iframe 导航到同源 URL 时会复用同一个 Window；登记其 Date.prototype 供同源子帧认领，避免二次补丁
+    if (shared.childDocs && typeof window !== 'undefined' && win !== window && win.Date && win.Date.prototype) {
+      shared.childDocs.set(win.Date.prototype, observeDoc);
+    }
   }
 
   /** 把补丁源码生成成可以放进 Worker 的脚本文本 */
@@ -1303,9 +1333,10 @@
   // 六、入口
   // ======================================================================
 
-  // 状态问答事件名（const 不会提升，必须放在入口调用 installStatusResponder 之前）
+  // 状态问答与复用 Window 认领事件名（const 不会提升，必须放在入口调用之前）
   const STATUS_REQ = 'v8m2qk7r.q';
   const STATUS_RES = 'v8m2qk7r.r';
+  const REALM_SYNC = 'v8m2qk7r.rs';
 
   const nativeFnToString = Function.prototype.toString; // 补丁前先留着，用来取 patchRealm 的源码
 
@@ -1322,6 +1353,24 @@
     if (__GEO_LOCALE_TEST__.noInstall) return;
   }
 
+  /** 检测本 iframe 是否由同源祖先在初始 about:blank 阶段补丁并复用 Window；是则把新 document 交给祖先的 MutationObserver 并跳过二次补丁 */
+  function claimReusedRealm() {
+    if (typeof window === 'undefined' || window !== globalThis || window.top === window) return false;
+    const NativeCE = typeof CustomEvent === 'function' ? CustomEvent : null;
+    if (!NativeCE) return false;
+    const dispatch = typeof EventTarget === 'function' && EventTarget.prototype && EventTarget.prototype.dispatchEvent;
+    let p = window.parent;
+    while (p) {
+      try {
+        const ev = new NativeCE(REALM_SYNC, { detail: { proto: Date.prototype, doc: document }, cancelable: true });
+        if (dispatch ? !Reflect.apply(dispatch, p, [ev]) : !p.dispatchEvent(ev)) return true;
+        if (p === p.parent) break;
+        p = p.parent;
+      } catch (e) { break; }
+    }
+    return false;
+  }
+
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
   // SPOOF：改时区，语言改成 SPOOF_LANGUAGES；DIRECT：时区不动，只把语言改成 DIRECT_LANGUAGES。
   // about:blank 等没有主机名的 DIRECT 页面不动（由父页面的 iframe 钩子处理）
@@ -1329,22 +1378,39 @@
   const langs = policy.mode === 'SPOOF' ? SPOOF_LANGUAGES : policy.host ? DIRECT_LANGUAGES : null;
   let applied = false; // 是否真的打上了补丁
   if (tz || langs) {
-    const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet() };
-    try {
-      patchRealm(globalThis, tz, shared, langs);
+    if (claimReusedRealm()) {
       applied = true;
-    } catch (e) {
-      console.warn('[Geo Locale] 补丁失败:', e);
-    }
-    if (applied && typeof window !== 'undefined' && window === globalThis) {
-      // 仅在 SPOOF（改了时区）站点启用 Worker 补丁；国内/内网 DIRECT 站点不包装，避免无谓拦截与相对路径风险
-      // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
-      let workerSource = null;
-      const getWorkerSource = PATCH_WORKERS && tz
-        ? () => workerSource || (workerSource = buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)))
-        : null;
-      const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
-      if (PATCH_IFRAMES) hookFrames(window, tz, shared, langs, getWorkerSource, blobState);
+    } else {
+      const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet(), childDocs: new WeakMap() };
+      try {
+        patchRealm(globalThis, tz, shared, langs);
+        applied = true;
+      } catch (e) {
+        console.warn('[Geo Locale] 补丁失败:', e);
+      }
+      if (applied && typeof window !== 'undefined' && window === globalThis) {
+        // 仅在 SPOOF（改了时区）站点启用 Worker 补丁；国内/内网 DIRECT 站点不包装，避免无谓拦截与相对路径风险
+        // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
+        let workerSource = null;
+        const getWorkerSource = PATCH_WORKERS && tz
+          ? () => workerSource || (workerSource = buildWorkerPatchSource(tz, langs, nativeFnToString.call(patchRealm)))
+          : null;
+        const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
+        if (PATCH_IFRAMES) {
+          hookFrames(window, tz, shared, langs, getWorkerSource, blobState);
+          try {
+            window.addEventListener(REALM_SYNC, (ev) => {
+              if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+              const d = ev && ev.detail;
+              const observe = d && shared.childDocs.get(d.proto);
+              if (!observe) return;
+              shared.childDocs.delete(d.proto);
+              ev.preventDefault();
+              if (d.doc) observe(d.doc);
+            }, { capture: true });
+          } catch (e) { /* 忽略 */ }
+        }
+      }
     }
   }
   // 无论哪种情况，都回答状态脚本的询问（见下）
@@ -1399,9 +1465,14 @@
   //    Worker 里再创建的嵌套 Worker 也不处理。
   // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame
   //    里按它自己的域名再跑一次本脚本（manifest 里 all_frames: true，默认会跑）。
-  //    动态创建的 about:blank / srcdoc iframe 靠同步 DOM 插入钩子、contentWindow getter 与 MutationObserver 补，
-  //    但 innerHTML / insertAdjacentHTML 同步插入后立刻读 window.frames[i]、sandbox="allow-scripts" 匿名沙箱 iframe 及
-  //    window.open 弹出的空白窗口不一定覆盖。
+  //    动态创建的 about:blank / srcdoc iframe 靠同步 DOM 插入钩子、contentWindow getter 与 MutationObserver 补；
+  //    若初始 about:blank iframe 随后导航到同源 URL 并复用 Window，子帧会认领已有补丁并沿用父页的 webRequest Worker CSP 判定
+  //    （子页自身的 <meta> CSP 仍会动态校验，但子页 HTTP 响应头 CSP 若比父页更严，Worker 仍可能被拦截）。
+  //    Element 的 innerHTML / outerHTML 只在 frame 数增加时同步补丁：等量或减少替换（如容器里原有 1 个 iframe，
+  //    又被 innerHTML 换成 1 个）之后立刻读 window.frames[i] 拿到的是未补丁的新 window，要等 MutationObserver；
+  //    ShadowRoot 的 innerHTML、setHTMLUnsafe、Range.insertNode、document.write 写入的 iframe 也没有同步钩子。
+  //    页面自己往 innerHTML 等写入未经 Trusted Types 处理的字符串被拦截时，调用栈顶是本脚本，Chrome 可能记成扩展报错。
+  //    sandbox="allow-scripts" 匿名沙箱 iframe 及 window.open 弹出的空白窗口不一定覆盖。
   // 3. Function.prototype.toString 伪装：
   //    被替换的函数在 toString / Function.prototype.toString.call 下显示 "function xxx() { [native code] }"，
   //    name、length、没有 prototype、不能 new、属性描述符都和原生一致，能骗过常见的简单检测。
