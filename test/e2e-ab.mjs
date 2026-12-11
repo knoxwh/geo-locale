@@ -1,8 +1,8 @@
 // 用法：node test/e2e-ab.mjs [--headed] [--perf] [--verbose]（需要 Node 22+ 和本机 Chrome；可用环境变量 CHROME 指定路径）
 // 本地回环真浏览器 A/B 对比：同一个 Chrome 分别「不装扩展」和「装本扩展」打开同一组本地页面，逐项比对：
-//   - 被钩 API 的形状：name / length / toString / prototype / 属性描述符 / 原型链 / 能否 new / 错误调用的报错类型与文案；
-//   - 真 ICU 输出：Date / Intl / Temporal / toLocale* / navigator.language(s)；
-//   - 环境：顶层、同源 about:blank / srcdoc / URL iframe、跨域 iframe、URL / module / blob Worker、各种 iframe 插入路径、Trusted Types 页面。
+//   - 被钩与未钩 API 的形状：name / length / toString / prototype / 属性描述符 / 原型链 / 能否 new / 错误调用的报错类型与文案；
+//   - 真 ICU 输出：Date / Intl / Temporal / toLocale* / Document.lastModified / navigator.language(s)；
+//   - 环境：顶层、同源 URL iframe、跨域 URL iframe、严格 Trusted Types 页面（验证零 DOM/Worker 侵入与零扩展报错）。
 // 基准是原生 Chrome 直接跑在目标环境里：SPOOF 页对比 TZ=America/New_York + 同一浏览器语言的原生结果，DIRECT 页对比同一系统时区 + 同一浏览器语言（零修改）。
 // 期望伪装的值因此也必须与原生逐字相同；KNOWN 里是已知限制，只报告不算失败。有意外差异时退出码为 1。
 // 只连 127.0.0.1：--host-resolver-rules 把假域名映射到本机、其余域名一律解析失败，--no-proxy-server，关掉后台联网和组件更新，
@@ -24,13 +24,12 @@ const HOSTS = [SPOOF_HOST, OTHER_HOST, DIRECT_HOST, OTHER_DIRECT_HOST];
 // 已知：src/geo-locale.js 末尾「已知限制」里写明的；待修：这个脚本发现、还没修的真实差异，修好后删掉对应条目。
 const P = String.raw`^\[ext [^\]]+\] `;
 const KNOWN = [
-  [new RegExp(P + String.raw`spoof/ins/(innerHTML-equal-count|shadowRoot\.innerHTML|setHTMLUnsafe|range\.insertNode|document\.write|window\.open)$`), '已知', '这些插入方式没有同步钩子（等 MutationObserver）或不覆盖'],
-  [new RegExp(P + String.raw`spoof/workers/(nested|shared)/`), '已知', '嵌套 / SharedWorker 不补丁'],
-  [new RegExp(P + String.raw`spoof-tt/console/(\[EXT\] )?This document requires 'TrustedHTML' assignment`), '已知', '页面自己往 innerHTML 写裸字符串被 Trusted Types 拦截时，调用栈顶是本脚本，记成扩展报错'],
-  [new RegExp(P + String.raw`[^/]+/frames/(blank|srcdoc|nested-blank|same-origin-url)/shape\.Temporal\.`), '已知', '旧版 V8 的 Temporal 在首次访问时按访问者 realm 创建（仅对 Chrome < 158 放行）', (ver) => ver > 0 && ver < 158],
+  [new RegExp(P + String.raw`spoof/(top|frames/[^/]+)/stackExt\.(Date|Intl\.DateTimeFormat|Temporal|Document\.prototype\.lastModified|Function\.prototype\.toString)`), '已知', '基础版不清理被补丁时区方法的 Error.stack'],
+  [new RegExp(P + String.raw`spoof/(top|frames/[^/]+)/v\.stackTop$`), '已知', '基础版不清理 Date.prototype.toString 抛错的 Error.stack'],
+  [new RegExp(P + String.raw`[^/]+/frames/same-origin-url/shape\.Temporal\.`), '已知', '旧版 V8 的 Temporal 在首次访问时按访问者 realm 创建（仅对 Chrome < 158 放行）', (ver) => ver > 0 && ver < 158],
 ];
 
-// ---------------------------------------------------------------- 探针（序列化后在页面 / Worker 里运行，必须自包含）
+// ---------------------------------------------------------------- 探针（序列化后在页面 / iframe 里运行，必须自包含）
 function realmProbe(g) {
   const out = {};
   const errStr = (label, f) => {
@@ -83,7 +82,7 @@ function realmProbe(g) {
   shape('BigInt.prototype.toLocaleString', g.BigInt && g.BigInt.prototype, 'toLocaleString');
   shape('Array.prototype.toLocaleString', g.Array.prototype, 'toLocaleString');
   shape('Function.prototype.toString', g.Function.prototype, 'toString');
-  const NavP = (g.Navigator || g.WorkerNavigator).prototype;
+  const NavP = g.Navigator.prototype;
   shape('Navigator.language', NavP, 'language');
   shape('Navigator.languages', NavP, 'languages');
   const Tp = g.Temporal;
@@ -94,18 +93,6 @@ function realmProbe(g) {
   shape('Worker', g, 'Worker');
   shape('URL.createObjectURL', g.URL, 'createObjectURL');
   shape('URL.revokeObjectURL', g.URL, 'revokeObjectURL');
-  if (g.WorkerLocation) {
-    for (const k of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'toString']) {
-      shape('WorkerLocation.prototype.' + k, g.WorkerLocation.prototype, k);
-    }
-    if (g.WorkerGlobalScope) {
-      for (const k of ['importScripts', 'fetch']) shape('WorkerGlobalScope.prototype.' + k, g.WorkerGlobalScope.prototype, k);
-      keys('WorkerGlobalScope.prototype', g.WorkerGlobalScope.prototype);
-    }
-    if (g.XMLHttpRequest) shape('XMLHttpRequest.prototype.open', g.XMLHttpRequest.prototype, 'open');
-    for (const c of ['Request', 'WebSocket', 'EventSource']) shape(c, g, c);
-    keys('WorkerLocation.prototype', g.WorkerLocation.prototype);
-  }
   if (g.document) {
     if (g.Document) shape('Document.prototype.lastModified', g.Document.prototype, 'lastModified');
     for (const k of ['appendChild', 'insertBefore', 'replaceChild']) shape('Node.prototype.' + k, g.Node.prototype, k);
@@ -180,9 +167,6 @@ function realmProbe(g) {
     }
     return stackCheck();
   });
-  if (g.location && g.location.protocol === 'data:') {
-    T('v.dataMime', () => g.location.href.slice(5, g.location.href.indexOf(',')).split(';')[0].trim().toLowerCase());
-  }
   T('v.relative', () => new I.RelativeTimeFormat().format(-1, 'day'));
   T('v.list', () => new I.ListFormat().format(['a', 'b', 'c']));
   T('v.displayNames', () => new I.DisplayNames(undefined, { type: 'region' }).of('US'));
@@ -200,25 +184,13 @@ function realmProbe(g) {
   return out;
 }
 
-// 新插入 iframe 的简要指纹
-function mini(w) {
-  try { const d = new w.Date(Date.UTC(2024, 6, 15, 12)); return [new w.Intl.DateTimeFormat().resolvedOptions().timeZone, d.getTimezoneOffset(), w.navigator.language, String(d), d.toLocaleString()].join(' | '); } catch (e) { return 'THROW ' + e.name + ': ' + e.message; }
-}
-
 // ---------------------------------------------------------------- 主页面（在浏览器里运行）
 async function pageMain(OTHER_ORIGIN, PERF) {
   const R = { early: window.__early, lastModified: document.lastModified };
-  const last = () => window[window.length - 1];
   const mk = () => document.createElement('iframe');
   const box = document.createElement('div');
   document.body.append(box);
-  const ins = (name, f) => { try { R['ins/' + name] = mini(f()); } catch (e) { R['ins/' + name] = 'THROW ' + e.message; } };
-  const probeSrc = await (await fetch('/probe.js')).text();
   R.top = realmProbe(window);
-  // 同源 about:blank / srcdoc：在父页面对它的 window 跑完整探针
-  { const f = mk(); box.appendChild(f); R['frames/blank'] = realmProbe(f.contentWindow); }
-  { const f = mk(); f.srcdoc = '<p>x'; box.appendChild(f); R['frames/srcdoc'] = realmProbe(last()); }
-  { const f = mk(); box.appendChild(f); const g = f.contentDocument.createElement('iframe'); f.contentDocument.body.appendChild(g); R['frames/nested-blank'] = realmProbe(g.contentWindow); }
   // 有真实 URL 的 iframe（同源 / 跨域）：子页面自己跑探针，postMessage 回来
   const viaMessage = (src) => new Promise((res) => {
     const f = mk(); const t = setTimeout(() => res({ error: 'timeout' }), 8000);
@@ -227,91 +199,34 @@ async function pageMain(OTHER_ORIGIN, PERF) {
   });
   R['frames/same-origin-url'] = await viaMessage('/frame');
   R['frames/cross-origin-url'] = await viaMessage(OTHER_ORIGIN + '/frame');
-  // iframe 插入路径：插入后立刻同步读 window[n]
-  const newFrame = (act) => {
-    const prev = new Set(); for (let i = 0; i < window.length; i++) prev.add(window[i]);
-    act();
-    for (let i = 0; i < window.length; i++) if (!prev.has(window[i])) return window[i];
-    throw new Error('new frame not found');
-  };
-  ins('appendChild', () => { box.appendChild(mk()); return last(); });
-  ins('append', () => { box.append(mk()); return last(); });
-  ins('prepend', () => newFrame(() => box.prepend(mk())));
-  ins('insertBefore', () => { box.insertBefore(mk(), null); return last(); });
-  ins('after', () => { const a = document.createElement('i'); box.append(a); a.after(mk()); return last(); });
-  ins('before', () => { const a = document.createElement('i'); box.append(a); a.before(mk()); return last(); });
-  ins('replaceChild', () => { const a = document.createElement('i'); box.append(a); box.replaceChild(mk(), a); return last(); });
-  ins('replaceChild-equal-count', () => { const a = mk(); box.append(a); return newFrame(() => box.replaceChild(mk(), a)); });
-  ins('replaceChild-2to1', () => { const w = document.createElement('div'); w.append(mk(), mk()); box.append(w); return newFrame(() => box.replaceChild(mk(), w)); });
-  ins('replaceWith', () => { const a = document.createElement('i'); box.append(a); a.replaceWith(mk()); return last(); });
-  ins('replaceWith-equal-count', () => { const a = mk(); box.append(a); return newFrame(() => a.replaceWith(mk())); });
-  ins('replaceWith-2to1', () => { const w = document.createElement('div'); w.append(mk(), mk()); box.append(w); return newFrame(() => w.replaceWith(mk())); });
-  ins('insertAdjacentElement', () => { box.insertAdjacentElement('beforeend', mk()); return last(); });
-  ins('fragment', () => { const fr = document.createDocumentFragment(); fr.append(mk()); box.appendChild(fr); return last(); });
-  ins('detached-innerHTML-then-append', () => { const d = document.createElement('div'); d.innerHTML = '<iframe></iframe>'; box.appendChild(d); return last(); });
-  ins('innerHTML', () => { const d = document.createElement('div'); box.append(d); d.innerHTML = '<iframe></iframe>'; return last(); });
-  ins('innerHTML-equal-count', () => { const d = document.createElement('div'); box.append(d); d.appendChild(mk()); d.innerHTML = '<iframe></iframe>'; return last(); });
-  ins('outerHTML', () => { const d = document.createElement('div'); box.append(d); d.outerHTML = '<div><iframe></iframe></div>'; return last(); });
-  ins('insertAdjacentHTML', () => { box.insertAdjacentHTML('beforeend', '<iframe></iframe>'); return last(); });
-  ins('createContextualFragment+append', () => { const r = document.createRange(); r.selectNodeContents(box); box.appendChild(r.createContextualFragment('<iframe></iframe>')); return last(); });
-  ins('range.insertNode', () => { const r = document.createRange(); r.selectNodeContents(box); r.collapse(false); r.insertNode(mk()); return last(); });
-  ins('shadowRoot.innerHTML', () => { const h = document.createElement('div'); box.append(h); h.attachShadow({ mode: 'open' }).innerHTML = '<iframe></iframe>'; return last(); });
-  if (Element.prototype.setHTMLUnsafe) ins('setHTMLUnsafe', () => { const d = document.createElement('div'); box.append(d); d.setHTMLUnsafe('<iframe></iframe>'); return last(); });
-  ins('document.write', () => { const f = mk(); box.appendChild(f); const doc = f.contentDocument; doc.open(); doc.write('<iframe></iframe>'); doc.close(); return f.contentWindow[0]; });
-  ins('window.open', () => { const w = open('about:blank'); try { return w; } finally { setTimeout(() => w && w.close(), 0); } });
-  // Worker：每个 Worker 里跑完整探针
-  const work = (mkw) => new Promise((res) => {
-    let w; try { w = mkw(); } catch (e) { return res({ error: 'THROW ' + e.message }); }
-    const t = setTimeout(() => res({ error: 'timeout' }), 8000);
-    const port = w.port || w; port.onmessage = (e) => { clearTimeout(t); res(e.data); }; w.onerror = (e) => { clearTimeout(t); res({ error: 'onerror ' + e.message }); };
-  });
-  const blobOf = (src, type) => URL.createObjectURL(new Blob([src], { type: type || 'text/javascript' }));
-  const body = probeSrc + '\npostMessage(realmProbe(self));';
-  R['workers/url-classic'] = await work(() => new Worker('/sub/w.js?backend=unary&session=s1#frag'));
-  R['workers/url-module'] = await work(() => new Worker('/sub/wm.js?backend=unary&session=s1#frag', { type: 'module' }));
-  R['workers/blob-classic'] = await work(() => new Worker(blobOf(body)));
-  R['workers/blob-module'] = await work(() => new Worker(blobOf(body), { type: 'module' }));
-  R['workers/iframe-ctor'] = await work(() => { const f = mk(); box.appendChild(f); return new f.contentWindow.Worker(blobOf(body)); });
-  R['workers/data'] = await work(() => new Worker('data:text/javascript,' + encodeURIComponent(body)));
-  R['workers/data-base64'] = await work(() => {
-    const bytes = new TextEncoder().encode(body);
-    let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return new Worker('data:text/javascript;base64,' + btoa(bin));
-  });
-  R['workers/data-module'] = await work(() => new Worker('data:text/javascript,' + encodeURIComponent(body + '\nexport {};'), { type: 'module' }));
-  R['workers/data-charset-hash'] = await work(() => new Worker('data:text/javascript;charset=utf-8,' + encodeURIComponent(body) + '#frag'));
-  R['workers/nested'] = await work(() => new Worker(blobOf('const w = new Worker(URL.createObjectURL(new Blob([' + JSON.stringify(body) + '], { type: "text/javascript" }))); w.onmessage = (e) => postMessage(e.data);')));
-  R['workers/shared'] = await work(() => new SharedWorker('/sw.js'));
   R.al = (await (await fetch('/echo')).json()).al;
   if (PERF) {
     const p = {}; const t = (k, n, f) => { const a = performance.now(); for (let i = 0; i < n; i++) f(i); p[k] = +(performance.now() - a).toFixed(1); };
     const d = document.createElement('div'); box.append(d);
-    t('innerHTML x10000 (no iframe)', 10000, (i) => { d.innerHTML = '<p>' + i + '</p><span>x</span>'; });
-    t('insertAdjacentHTML x10000 (no iframe)', 10000, (i) => { d.insertAdjacentHTML('beforeend', '<b>' + i + '</b>'); });
-    t('outerHTML x10000 (no iframe)', 10000, (i) => { const n = document.createElement('span'); box.append(n); n.outerHTML = '<span>' + i + '</span>'; });
+    t('innerHTML x10000', 10000, (i) => { d.innerHTML = '<p>' + i + '</p><span>x</span>'; });
     t('appendChild x10000', 10000, () => { d.appendChild(document.createElement('i')); });
-    t('innerHTML x200 (with iframe)', 200, () => { const e = document.createElement('div'); box.append(e); e.innerHTML = '<iframe></iframe>'; e.remove(); });
+    t('Date.toString x5000', 5000, (i) => { new Date(1.7e12 + i * 1000).toString(); });
     R.perf = p;
   }
   return R;
 }
 
-// Trusted Types 页面：合法 TrustedHTML 走 innerHTML / outerHTML / insertAdjacentHTML 不应多出报错；裸字符串两边都应被拦
+// Trusted Types 页面：合法 TrustedHTML 与裸字符串拦截表现应与原生完全一致（零 [EXT] 扩展归属报错）
 async function ttMain() {
-  const R = {}; const last = () => window[window.length - 1];
+  const R = {};
   const p = trustedTypes.createPolicy('p1', { createHTML: (s) => s });
   const box = document.createElement('div'); document.body.append(box);
-  const ins = (name, f) => { try { R[name] = mini(f()); } catch (e) { R[name] = 'THROW ' + e.name + ': ' + e.message; } };
-  ins('innerHTML-trusted', () => { const d = document.createElement('div'); box.append(d); d.innerHTML = p.createHTML('<iframe></iframe>'); return last(); });
-  ins('outerHTML-trusted', () => { const d = document.createElement('div'); box.append(d); d.outerHTML = p.createHTML('<div><iframe></iframe></div>'); return last(); });
-  ins('insertAdjacentHTML-trusted', () => { box.insertAdjacentHTML('beforeend', p.createHTML('<iframe></iframe>')); return last(); });
-  ins('tt-raw-string', () => { box.innerHTML = '<iframe></iframe>'; return last(); });
+  const run = (name, f) => { try { R[name] = String(f()); } catch (e) { R[name] = 'THROW ' + e.name + ': ' + e.message; } };
+  run('innerHTML-trusted', () => { const d = document.createElement('div'); box.append(d); d.innerHTML = p.createHTML('<p>ok</p>'); return d.children.length; });
+  run('outerHTML-trusted', () => { const d = document.createElement('div'); box.append(d); d.outerHTML = p.createHTML('<span>ok</span>'); return box.children.length; });
+  run('insertAdjacentHTML-trusted', () => { box.insertAdjacentHTML('beforeend', p.createHTML('<b>ok</b>')); return box.children.length; });
+  run('tt-raw-string', () => { box.innerHTML = '<p>bad</p>'; return box.children.length; });
   return R;
 }
 
 // ---------------------------------------------------------------- 本地服务器
 function startServer() {
-  const probe = realmProbe.toString() + '\n' + mini.toString() + '\n';
+  const probe = realmProbe.toString() + '\n';
   const early = `<script>window.__early = (() => { const d = new Date(Date.UTC(2024, 6, 15, 12)); return [Intl.DateTimeFormat().resolvedOptions().timeZone, Intl.DateTimeFormat().resolvedOptions().locale, d.getTimezoneOffset(), navigator.language, String(d), d.toLocaleString()].join(' | '); })();</script>`;
   const log = [];
   const server = http.createServer((req, res) => {
@@ -328,51 +243,6 @@ function startServer() {
       case '/frame': return send('text/html', `<!doctype html><meta charset="utf-8">${early}<script src="/probe.js"></script><script>parent.postMessage(Object.assign(realmProbe(window), { early: window.__early, lastModified: document.lastModified }), '*');</script>`,
         { 'last-modified': 'Mon, 15 Jul 2024 12:34:56 GMT' });
       case '/probe.js': return send('text/javascript', probe);
-      case '/sub/w-helper.js': return send('text/javascript', 'self.__helperLoc = [location.pathname, location.search, location.hash].join("|");');
-      case '/sub/w-nested.js': return send('text/javascript', 'postMessage(location.pathname);');
-      case '/sub/w.js': return send('text/javascript', probe + `
-        (async () => {
-          const r = realmProbe(self);
-          r.loc = {
-            href: location.href, origin: location.origin, protocol: location.protocol,
-            host: location.host, hostname: location.hostname, port: location.port,
-            pathname: location.pathname, search: location.search, hash: location.hash,
-            str: String(location), isWL: location instanceof WorkerLocation,
-            relUrl: new URL('./w-helper.js', location).href,
-          };
-          importScripts('./w-helper.js');
-          r.relImportScripts = self.__helperLoc;
-          r.relReq = [new Request('w-helper.js').url, new Request('../echo').url, new Request('/echo').url, new Request('').url];
-          r.relFetch = [(await (await fetch('../echo')).json()).ok, (await (await fetch('/echo')).json()).ok];
-          r.relXhr = await new Promise((res) => { const x = new XMLHttpRequest(); x.open('GET', '../echo'); x.onload = () => res(JSON.parse(x.responseText).ok); x.onerror = () => res('err'); x.send(); });
-          r.relWsBad = (() => { try { new WebSocket('/ws#h'); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })();
-          r.relEs = await new Promise((res) => { const es = new EventSource('../sse'); es.onopen = () => { const u = es.url; es.close(); res(u); }; es.onerror = () => { es.close(); res('err'); }; });
-          r.relNested = await new Promise((res) => { const nw = new Worker('./w-nested.js'); nw.onmessage = (e) => { nw.terminate(); res(e.data); }; nw.onerror = (e) => res('err:' + e.message); });
-          postMessage(r);
-        })();
-      `);
-      case '/sub/wm.js': return send('text/javascript', probe + `
-        (async () => {
-          const r = realmProbe(self);
-          r.loc = {
-            href: location.href, origin: location.origin, protocol: location.protocol,
-            host: location.host, hostname: location.hostname, port: location.port,
-            pathname: location.pathname, search: location.search, hash: location.hash,
-            str: String(location), isWL: location instanceof WorkerLocation,
-            relUrl: new URL('./w-helper.js', location).href,
-          };
-          r.relReq = [new Request('w-helper.js').url, new Request('../echo').url, new Request('/echo').url, new Request('').url];
-          r.relFetch = [(await (await fetch('../echo')).json()).ok, (await (await fetch('/echo')).json()).ok];
-          r.relXhr = await new Promise((res) => { const x = new XMLHttpRequest(); x.open('GET', '../echo'); x.onload = () => res(JSON.parse(x.responseText).ok); x.onerror = () => res('err'); x.send(); });
-          r.relWsBad = (() => { try { new WebSocket('/ws#h'); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } })();
-          r.relEs = await new Promise((res) => { const es = new EventSource('../sse'); es.onopen = () => { const u = es.url; es.close(); res(u); }; es.onerror = () => { es.close(); res('err'); }; });
-          r.relNested = await new Promise((res) => { const nw = new Worker('./w-nested.js'); nw.onmessage = (e) => { nw.terminate(); res(e.data); }; nw.onerror = (e) => res('err:' + e.message); });
-          postMessage(r);
-        })();
-        export {};
-      `);
-      case '/sw.js': return send('text/javascript', probe + 'onconnect = (e) => e.ports[0].postMessage(realmProbe(self));');
-      case '/sse': return send('text/event-stream', ': ok\n\n');
       case '/echo': return send('application/json', JSON.stringify({ al: req.headers['accept-language'] || null, ok: true }));
       case '/favicon.ico': res.writeHead(204); return res.end();
       default: res.writeHead(404); return res.end();
@@ -522,7 +392,7 @@ async function main() {
     console.log(browserVer);
     const chromeMajor = Number((browserVer.match(/Chrome\/(\d+)/) || [])[1]) || 0;
     if (VERBOSE) console.log(JSON.stringify(nativeNY['en-US'].pages.spoof).slice(0, 1500));
-    // 基准本身要对：Chrome 必须真的跑在目标时区和语言里，且 Worker 基准探针全部成功（避免两侧同时报错误判为一致）
+    // 基准本身要对：Chrome 必须真的跑在目标时区和语言里（避免两侧同时异常误判为一致）
     const sanity = (r, tz, lang) => {
       const page = r.pages[Object.keys(r.pages)[0]].result || {};
       const top = page.top || {};
@@ -530,17 +400,6 @@ async function main() {
       if (!res.includes(`"timeZone":"${tz}"`) || !res.includes(`"locale":"${lang}"`) || !nav.startsWith(`["${lang}"`)) {
         console.error(`原生基准没有跑在目标时区 / 语言里（期望 ${tz} / ${lang}，TZ 或 --lang 未生效）：`, top['v.resolved'], top['v.navigator']);
         process.exit(2);
-      }
-      for (const [k, p] of [['workers/url-classic', '/sub/w.js'], ['workers/url-module', '/sub/wm.js']]) {
-        const w = page[k] || {};
-        const ok = w.loc && w.loc.pathname === p && w.loc.search === '?backend=unary&session=s1' && w.loc.hash === '#frag'
-          && w.loc.isWL === true && Array.isArray(w.relFetch) && w.relFetch[0] === true && w.relFetch[1] === true
-          && w.relXhr === true && typeof w.relEs === 'string' && w.relEs.endsWith('/sse') && w.relNested === '/sub/w-nested.js'
-          && (k !== 'workers/url-classic' || w.relImportScripts === '/sub/w.js|?backend=unary&session=s1|#frag');
-        if (!ok) {
-          console.error(`原生基准 ${k} 相对 URL / WorkerLocation 探针异常：`, JSON.stringify({ loc: w.loc, relImportScripts: w.relImportScripts, relFetch: w.relFetch, relXhr: w.relXhr, relEs: w.relEs, relNested: w.relNested }));
-          process.exit(2);
-        }
       }
     };
     for (const [tz, lang] of ENVS) {
@@ -566,7 +425,7 @@ async function main() {
     console.log(`\n一致 ${report.same} 项；已知限制 / 待修 ${report.known.length} 项；意外差异 ${report.fail.length} 项`);
     for (const [why, ks] of [...grouped].sort()) console.log(`  ${why}：${[...ks].slice(0, VERBOSE ? 9999 : 4).join('，')}${ks.size > 4 && !VERBOSE ? ` 等 ${ks.size} 项` : ''}`);
     // 意外差异：同一检查项在不同环境 / realm 里重复出现时合并成一条，列出出现位置
-    const realmRe = /^\[ext ([^\]]+)\] ([^/]+)\/((?:top|ins|console|frames\/[^/]+|workers\/[^/]+)\/)?/;
+    const realmRe = /^\[ext ([^\]]+)\] ([^/]+)\/((?:top|console|frames\/[^/]+)\/)?/;
     const fails = new Map();
     for (const f of report.fail) {
       const m = f.key.match(realmRe);

@@ -17,40 +17,25 @@ Ported from the Tampermonkey userscript "Fake Timezone" v2.3.
 ## How it works
 
 - `src/geo-locale.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
-  frames, so it patches the page's real `Date` / `Intl.DateTimeFormat` / `Temporal` /
-  `Document.prototype.lastModified` on SPOOF sites. Same-origin iframes and SPOOF sites' same-origin /
-  `blob:` / `data:` dedicated workers (`PATCH_WORKERS`) are patched too. Known limits are listed at the
-  end of the file.
+  URL frames (`all_frames: true`), patching `Date` / `Intl.DateTimeFormat` / `Temporal` /
+  `Document.prototype.lastModified` (with lightweight `Function.prototype.toString` masking) on SPOOF
+  sites, and leaving DIRECT sites completely untouched. Known limits are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
   by `GEOSITE,cn`. It loads right before the main script; the script takes it and deletes the global.
 - Your own rules (company intranet etc.) live in `src/user-rules.js`, which is git-ignored and checked
   before the built-in rules.
-- Limits: page scripts can't change browser-native widgets (the display format of `<input type="date">`),
-  system timezone, or non-JS network signals (HTTP headers / WebRTC / DNS). On SPOOF sites, dedicated
-  workers are wrapped in a `blob:` script (or `data:` splice) so they see the same timezone as the page;
-  `src/background.js` reads enforced response CSP / Trusted Types headers via the `webRequest` permission
-  (combined with in-page `<meta>` CSP) so restricted sites fall back to native without triggering extra
-  extension errors (if a page's own worker call would already be blocked by CSP, the error is still
-  attributed to the extension wrapper; `Content-Security-Policy-Report-Only` headers are not analyzed and
-  may still emit reports; same-origin workers created synchronously before the async CSP verdict arrives,
-  or on pages served from Service Worker cache without hitting `webRequest`, conservatively fall back to
-  native; wrapped same-origin workers restore `self.location` and relative URL resolution
-  for `importScripts` / `fetch` / `Request` / `XHR` / `WebSocket` / `EventSource` / `Worker`, using the
-  requested script URL if it redirects; set `PATCH_WORKERS = false` to disable).
-  `challenges.cloudflare.com` (Cloudflare Turnstile) enforces a Trusted Types allowlist that prevents
-  wrapping its workers, so it is excluded from content-script injection (`exclude_matches`) to avoid
-  frame/worker timezone mismatch. `SharedWorker`, `ServiceWorker`, and nested workers are not patched.
-  Wrapped native methods strip extension and worker-patch frames from `Error.stack` when they throw
-  (without re-dispatching `ErrorEvent`); scrubbing is skipped if a custom `Error.prepareStackTrace` is
-  present, stacks deeper than V8's default 10-frame limit lose up to 3 frames, `data:` worker user frames
-  still contain the rewritten `data:` URL, and browser-level console attribution (e.g. a page writing a
-  raw string to `innerHTML` under Trusted Types) can still point at the extension wrapper.
+- Limits: to stay low-intrusion and zero-breakage (no DOM prototype hooks, no `MutationObserver`, no Worker
+  wrapping, no `webRequest` or host permissions), Web Workers (`Worker` / `SharedWorker` / `ServiceWorker`)
+  and dynamically created `about:blank` / `srcdoc` iframes keep the system timezone. URL iframes are patched
+  automatically by Chrome's `all_frames: true`. `challenges.cloudflare.com` (Cloudflare Turnstile) is excluded
+  from injection (`exclude_matches`) to avoid frame/worker timezone mismatch. `Error.stack` is not scrubbed on
+  patched timezone methods; browser-native widgets (`<input type="date">`), system timezone, and non-JS network
+  signals (HTTP headers / WebRTC / DNS) are not affected.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays
   visible at 16px. Hover for host, matched rule and timezone.
-  `src/status.js` (isolated world, all frames) bridges `src/geo-locale.js` and `src/background.js` over
-  `CustomEvent`: it forwards top-frame status for the toolbar icon and relays `webRequest`-derived CSP
-  verdicts to SPOOF frames.
+  `src/status.js` (isolated world, top frame only) relays top-frame status from `src/geo-locale.js` to
+  `src/background.js` over `CustomEvent`.
 
 ## Install
 

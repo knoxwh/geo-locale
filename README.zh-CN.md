@@ -14,28 +14,20 @@ Chrome（MV3）扩展：按地区切换时区，规则是 `src/geo-locale.js` �
 
 ## 原理
 
-- `src/geo-locale.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有 frame 里运行，
-  在 SPOOF 站点改的是页面真正的 `Date` / `Intl.DateTimeFormat` / `Temporal` / `Document.prototype.lastModified`。
-  同源 iframe 和 SPOOF 站点的同源 / `blob:` / `data:` 专用 Worker（`PATCH_WORKERS`）也会补丁。已知限制见文件末尾。
+- `src/geo-locale.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有带 URL 的 frame（`all_frames: true`）里运行，
+  在 SPOOF 站点只改 `Date` / `Intl.DateTimeFormat` / `Temporal` / `Document.prototype.lastModified`
+  （加轻量 `Function.prototype.toString` 伪装），DIRECT 站点完全不碰任何原生 API；不改 DOM 方法，不包装 Worker，零敏感权限。
+  已知限制见文件末尾。
 - `src/cn-domains.js` 是打包进扩展的国内域名表（Loyalsoldier `direct.txt`，约 11 万条），供 `GEOSITE,cn` 使用。
   它紧挨着主脚本之前加载，主脚本取走后删掉这个全局变量。
 - 自己的规则（公司内网等）写在 `src/user-rules.js`，不进 git，排在内置规则前面。
-- 限制：页面脚本改不了浏览器原生控件（`<input type="date">` 的显示格式）、系统时区或非 JS 网络信号（HTTP 头 / WebRTC / DNS）；
-  SPOOF 站点的专用 Worker 默认用 `blob:`（或 `data:` 拼接）包装（`PATCH_WORKERS`），使其时区跟页面一致；后台借助 `webRequest` 权限
-  只读预检响应头里的强制 CSP / Trusted Types（并结合页面 `<meta>` CSP），受限站点会自动回退原生，避免扩展主动触发拦截报错
-  （但页面自己的 Worker 调用若本来就会被 CSP 拦下，报错仍会记在扩展包装层头上；report-only 策略不会分析，仍可能发报告；
-  预检结果异步到达前极早期同步创建的同源 Worker，以及离线 Service Worker 缓存等未经过 `webRequest` 的同源 Worker 会保守回退原生；
-  被包装的同源 Worker 会还原 `self.location` 与 `importScripts` / `fetch` / `Request` / XHR / `WebSocket` / `EventSource` / `Worker`
-  的相对 URL 解析，若脚本发生 HTTP 重定向仍按请求时的原 URL；可设 `PATCH_WORKERS = false` 关闭）；
-  `challenges.cloudflare.com`（Cloudflare Turnstile）强制 Trusted Types 白名单导致无法包装其 Worker，
-  已在 `manifest.json`（`exclude_matches`）中排除，避免验证框主线程与 Worker 时区不一致；
-  `SharedWorker`、`ServiceWorker` 和嵌套 Worker 不处理。被包装的原生方法抛错时会从 `Error.stack` 剔除
-  扩展及 Worker 补丁栈帧（不重发 `ErrorEvent`）；页面自定义 `Error.prepareStackTrace` 时会跳过清理，
-  超过 V8 默认 10 帧上限的调用栈最多会少 3 帧，`data:` Worker 用户帧的 URL 仍含改写后的 `data:` 地址，
-  浏览器控制台级归属（如页面自身在 Trusted Types 下写裸字符串到 `innerHTML`）仍可能指向扩展包装层。
+- 限制：为了低侵入、零破坏（不钩 DOM 原型方法、不挂 `MutationObserver`、不包装 Worker、无需 `webRequest` 或主机权限），
+  Web Worker（`Worker` / `SharedWorker` / `ServiceWorker`）和动态 `about:blank` / `srcdoc` iframe 保持系统真实时区；
+  带独立 URL 的 iframe 由 Chrome 的 `all_frames: true` 自动注入处理。
+  `challenges.cloudflare.com`（Cloudflare Turnstile）已在 `manifest.json`（`exclude_matches`）中排除，避免验证框主线程与 Worker 时区不一致。
+  不清理被补丁时区方法的 `Error.stack`；页面脚本也改不了浏览器原生控件（`<input type="date">`）、系统时区或非 JS 网络信号（HTTP 头 / WebRTC / DNS）。
 - 工具栏图标按标签页变色：**蓝紫** = 已伪装，**红橙** = 直连，**琥珀** = 补丁失败，**灰色**（默认）= 没注入。不用文字角标，16px 下图案不会被挡。
-  鼠标悬停可看主机名、命中规则和时区。`src/status.js`（隔离环境，所有 frame）通过 `CustomEvent` 桥接主环境脚本与 `src/background.js`：
-  负责上报顶层页面状态给图标，并在 SPOOF frame 里转发后台用 `webRequest` 预检好的 CSP 判定结果。
+  鼠标悬停可看主机名、命中规则和时区。`src/status.js`（隔离环境，仅顶层窗口）通过 `CustomEvent` 把主环境状态转发给 `src/background.js`。
 
 ## 安装
 

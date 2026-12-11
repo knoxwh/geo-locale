@@ -34,16 +34,6 @@
   /** 默认伪装的时区（规则里写 SPOOF 就用它） */
   const TARGET_TZ = 'America/New_York';
 
-  /** 给同源 iframe（含 about:blank / srcdoc）补丁 */
-  const PATCH_IFRAMES = true;
-
-  /**
-   * 给 SPOOF 站点上的同源 / blob: / data: 专用 Worker 补丁，默认开启以保证 Worker 与页面的时区一致。
-   * 后台通过 webRequest 预检响应头 CSP / Trusted Types（并结合页面 <meta> CSP），受限时自动回退原生且不触发拦截报错；
-   * 其余副作用见文件末尾「已知限制」，可改成 false 关闭。
-   */
-  const PATCH_WORKERS = true;
-
   // ======================================================================
   // 二、规则表（Clash 风格）
   // ======================================================================
@@ -340,105 +330,34 @@
   }
 
   // ======================================================================
-  // 四、时区补丁（对一个 JS 全局环境生效：window / iframe / worker）
-  //
-  // 注意：这个函数会被 toString() 后塞进 Worker 的 Blob，所以必须自包含，
-  // 不能引用外面的任何变量，只能用 JS 内置对象。
+  // 四、时区补丁（对当前 JS 全局环境生效）
   // ======================================================================
 
+  const patchedRealms = new WeakSet();
+
   /**
-   * @param win    要打补丁的全局对象（window、iframe 的 contentWindow、worker 的 self）
-   * @param tz     目标时区，如 'America/New_York'
-   * @param shared 可选：{ sources: WeakMap, realms: WeakSet }，同一页面的多个 window 共用，
-   *               这样跨 iframe 调用 Function.prototype.toString 也能伪装
+   * @param win 要打补丁的全局对象（window / globalThis）
+   * @param tz  目标时区，如 'America/New_York'
    */
-  function patchRealm(win, tz, shared) {
+  function patchRealm(win, tz) {
     'use strict';
     if (!tz) return;
-    shared = shared || {};
-    if (!shared.sources) shared.sources = new WeakMap();
-    if (!shared.realms) shared.realms = new WeakSet();
 
     const RealDate = win.Date;
     const DateProto = RealDate.prototype;
-    if (shared.realms.has(DateProto)) return; // 这个环境已经打过补丁
-    shared.realms.add(DateProto);
+    if (patchedRealms.has(DateProto)) return; // 这个环境已经打过补丁
+    patchedRealms.add(DateProto);
 
-    // iframe 里的函数原型链要指向它自己的 Function.prototype，否则跨窗口一比就露馅
+    const sources = new WeakMap();
     const foreign = win.Function.prototype !== Function.prototype;
-    const extOrigin = (shared && shared.extOrigin) || '';
-    const workerLines = (shared && shared.workerLines) || 0;
-    let workerUrl = '';
-    if (workerLines && !extOrigin) {
-      const st = new win.Error().stack;
-      if (typeof st === 'string') {
-        const m = st.match(/^\s+at\s+patchRealm\s+\((.+):\d+:\d+\)$/m);
-        if (m) workerUrl = m[1];
-      }
-    }
-    const shouldScrub = !!(extOrigin || workerUrl);
-    const workerPrefix = workerUrl ? workerUrl + ':' : '';
 
-    // ---------- 工具：错误栈清理、安装函数、伪装成原生 ----------
-
-    /** 从 Error.stack 剔除本扩展 / Worker 补丁帧；存在自定义 Error.prepareStackTrace 时跳过，避免破坏其返回值与属性顺序 */
-    function scrub(e, targetWin) {
-      if (!shouldScrub || !e || (typeof e !== 'object' && typeof e !== 'function')) return;
-      const w = targetWin || win;
-      const errs = w && w.Error && w.Error !== Error ? [Error, w.Error] : [Error];
-      for (let i = 0; i < errs.length; i++) {
-        const d = Object.getOwnPropertyDescriptor(errs[i], 'prepareStackTrace');
-        if (d && (d.get || typeof d.value === 'function')) return;
-      }
-      try {
-        const s = e.stack;
-        if (typeof s !== 'string') return;
-        if (extOrigin ? s.indexOf(extOrigin) === -1 : s.indexOf(workerPrefix) === -1) return;
-        const lines = s.split('\n');
-        const out = [];
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          let drop = false;
-          if (/^\s+at\s/.test(line)) {
-            if (extOrigin) {
-              drop = line.indexOf(extOrigin) !== -1;
-            } else {
-              const pos = line.lastIndexOf(workerPrefix);
-              if (pos > 0 && (line.charCodeAt(pos - 1) === 40 || line.charCodeAt(pos - 1) === 32)) {
-                const m = line.slice(pos + workerPrefix.length).match(/^(\d+):\d+\)?$/);
-                if (m && Number(m[1]) <= workerLines) drop = true;
-              }
-            }
-          }
-          if (!drop) out.push(line);
-        }
-        if (out.length !== lines.length) {
-          try { e.stack = out.join('\n'); } catch (_) { /* 忽略不可写 stack */ }
-        }
-      } catch (_) { /* 清理失败不影响原错误抛出 */ }
-    }
-    if (extOrigin && !shared.scrub) shared.scrub = scrub;
+    // ---------- 工具：安装函数、伪装成原生 ----------
 
     /** 登记「原生」toString 结果，并修正原型链；返回 fn 本身 */
     function disguise(fn) {
       if (foreign) Object.setPrototypeOf(fn, win.Function.prototype);
-      shared.sources.set(fn, 'function ' + fn.name + '() { [native code] }');
+      sources.set(fn, 'function ' + fn.name + '() { [native code] }');
       return fn;
-    }
-
-    /** 包装非构造原生方法：抛错时剔除补丁栈帧，并保持 name / length / 无 prototype / toString */
-    function wrapFn(fn) {
-      if (!shouldScrub) return disguise(fn);
-      const name = fn.name;
-      const holder = {
-        [name]() {
-          try { return Reflect.apply(fn, this, arguments); }
-          catch (e) { scrub(e); throw e; }
-        },
-      };
-      const w = holder[name];
-      Object.defineProperty(w, 'length', { value: fn.length });
-      return disguise(w);
     }
 
     /** 覆盖属性值，保持原来的 writable / enumerable / configurable */
@@ -766,40 +685,38 @@
 
     // 参数名和个数必须与原生一致（length === 7）
     const FakeDate = function Date(year, monthIndex, date, hours, minutes, seconds, ms) {
-      try {
-        if (!new.target) return fullString(Reflect.apply(realNow, RealDate, [])); // Date() 当函数调用
-        const n = arguments.length;
-        let t;
-        if (n === 0) {
-          return Reflect.construct(RealDate, [], new.target);
-        } else if (n === 1) {
-          let tv;
-          // 只有对象才可能是 Date；数字、字符串直接走下面，避免对每个 new Date(number) 都抛一次异常再捕获（慢约 30 倍）
-          if (typeof year === 'object' && year !== null) {
-            try {
-              tv = Reflect.apply(getTime, year, []); // 传入的是 Date 对象：直接复制时间值
-            } catch (e) {
-              tv = undefined;
-            }
+      if (!new.target) return fullString(Reflect.apply(realNow, RealDate, [])); // Date() 当函数调用
+      const n = arguments.length;
+      let t;
+      if (n === 0) {
+        return Reflect.construct(RealDate, [], new.target);
+      } else if (n === 1) {
+        let tv;
+        // 只有对象才可能是 Date；数字、字符串直接走下面，避免对每个 new Date(number) 都抛一次异常再捕获（慢约 30 倍）
+        if (typeof year === 'object' && year !== null) {
+          try {
+            tv = Reflect.apply(getTime, year, []); // 传入的是 Date 对象：直接复制时间值
+          } catch (e) {
+            tv = undefined;
           }
-          if (tv !== undefined) {
-            t = tv;
-          } else {
-            const prim = toPrimitive(year);
-            t = typeof prim === 'string' ? parseString(prim) : +prim;
-          }
-        } else {
-          let y = +year;
-          const yi = Math.trunc(y);
-          if (yi >= 0 && yi <= 99) y = 1900 + yi; // 两位年份映射到 19xx
-          t = localToUtc(makeLocal(
-            y, +monthIndex,
-            n > 2 ? +date : 1, n > 3 ? +hours : 0, n > 4 ? +minutes : 0,
-            n > 5 ? +seconds : 0, n > 6 ? +ms : 0
-          ));
         }
-        return Reflect.construct(RealDate, [t], new.target);
-      } catch (e) { scrub(e); throw e; }
+        if (tv !== undefined) {
+          t = tv;
+        } else {
+          const prim = toPrimitive(year);
+          t = typeof prim === 'string' ? parseString(prim) : +prim;
+        }
+      } else {
+        let y = +year;
+        const yi = Math.trunc(y);
+        if (yi >= 0 && yi <= 99) y = 1900 + yi; // 两位年份映射到 19xx
+        t = localToUtc(makeLocal(
+          y, +monthIndex,
+          n > 2 ? +date : 1, n > 3 ? +hours : 0, n > 4 ? +minutes : 0,
+          n > 5 ? +seconds : 0, n > 6 ? +ms : 0
+        ));
+      }
+      return Reflect.construct(RealDate, [t], new.target);
     };
 
     // 复制静态属性（now / UTC / parse），保持原型链与 prototype
@@ -941,12 +858,12 @@
       return copy;
     }
 
-    for (const key of Object.keys(methods)) install(DateProto, key, wrapFn(methods[key]));
+    for (const key of Object.keys(methods)) install(DateProto, key, disguise(methods[key]));
 
     const statics = {
       parse(string) { return parseString(`${string}`); },
     };
-    install(FakeDate, 'parse', wrapFn(statics.parse));
+    install(FakeDate, 'parse', disguise(statics.parse));
 
     // ---------- Document.prototype.lastModified（浏览器按真实 OS 时区格式化 MM/DD/YYYY HH:MM:SS） ----------
 
@@ -956,18 +873,16 @@
     if (typeof origLastMod === 'function' && lmDesc.configurable) {
       const holder = {
         get lastModified() {
-          try {
-            const raw = Reflect.apply(origLastMod, this, []);
-            const m = typeof raw === 'string' && /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(raw);
-            if (!m) return raw;
-            const rd = new RealDate(+m[3], +m[1] - 1, +m[2], +m[4], +m[5], +m[6]);
-            if (+m[3] < 100) Reflect.apply(origDate.setFullYear, rd, [+m[3]]);
-            const t = Reflect.apply(getTime, rd, []);
-            if (t !== t) return raw;
-            const f = fieldsAt(t);
-            return pad(f.month + 1, 2) + '/' + pad(f.day, 2) + '/' + pad(f.year, 4) + ' ' +
-              pad(f.hour, 2) + ':' + pad(f.minute, 2) + ':' + pad(f.second, 2);
-          } catch (e) { scrub(e); throw e; }
+          const raw = Reflect.apply(origLastMod, this, []);
+          const m = typeof raw === 'string' && /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2}):(\d{2})$/.exec(raw);
+          if (!m) return raw;
+          const rd = new RealDate(+m[3], +m[1] - 1, +m[2], +m[4], +m[5], +m[6]);
+          if (+m[3] < 100) Reflect.apply(origDate.setFullYear, rd, [+m[3]]);
+          const t = Reflect.apply(getTime, rd, []);
+          if (t !== t) return raw;
+          const f = fieldsAt(t);
+          return pad(f.month + 1, 2) + '/' + pad(f.day, 2) + '/' + pad(f.year, 4) + ' ' +
+            pad(f.hour, 2) + ':' + pad(f.minute, 2) + ':' + pad(f.second, 2);
         },
       };
       const get = disguise(Object.getOwnPropertyDescriptor(holder, 'lastModified').get);
@@ -981,9 +896,7 @@
     // 显式传了 timeZone 的实例原样保留，所以不需要再改 resolvedOptions。
 
     const FakeDTF = function DateTimeFormat() {
-      try {
-        return Reflect.construct(NativeDTF, [arguments[0], withTz(arguments[1])], new.target || FakeDTF);
-      } catch (e) { scrub(e); throw e; }
+      return Reflect.construct(NativeDTF, [arguments[0], withTz(arguments[1])], new.target || FakeDTF);
     };
     wrapConstructor(win.Intl, 'DateTimeFormat', NativeDTF, FakeDTF);
 
@@ -993,7 +906,7 @@
     if (Now) {
       if (typeof Now.timeZoneId === 'function') {
         const holder = { timeZoneId() { return tz; } };
-        install(Now, 'timeZoneId', wrapFn(holder.timeZoneId));
+        install(Now, 'timeZoneId', disguise(holder.timeZoneId));
       }
       // 这几个不传时区时默认取系统时区，补上目标时区
       for (const key of ['zonedDateTimeISO', 'plainDateTimeISO', 'plainDateISO', 'plainTimeISO']) {
@@ -1002,7 +915,7 @@
         const holder = {
           [key]() { return Reflect.apply(orig, this, arguments[0] === undefined ? [tz] : arguments); },
         };
-        install(Now, key, wrapFn(holder[key]));
+        install(Now, key, disguise(holder[key]));
       }
     }
     const InstProto = win.Temporal && win.Temporal.Instant && win.Temporal.Instant.prototype;
@@ -1012,110 +925,10 @@
       const holder = {
         toLocaleString() { return Reflect.apply(origInstLocale, this, [arguments[0], withTz(arguments[1])]); },
       };
-      install(InstProto, 'toLocaleString', wrapFn(holder.toLocaleString));
+      install(InstProto, 'toLocaleString', disguise(holder.toLocaleString));
     }
 
-    if (shared.workerHref) patchWorkerBaseUrl(shared.workerHref);
     hookToString();
-
-    // ---------- Worker 基准地址：同源 Worker 被 blob: 包装后还原 self.location 与相对路径解析 ----------
-
-    function patchWorkerBaseUrl(href) {
-      const NativeURL = win.URL;
-      if (typeof NativeURL !== 'function') return;
-      let base;
-      try { base = new NativeURL(href); } catch (e) { return; }
-
-      const locProto = win.WorkerLocation && win.WorkerLocation.prototype;
-      if (locProto) {
-        for (const key of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
-          const old = Object.getOwnPropertyDescriptor(locProto, key);
-          if (!old || !old.get || !old.configurable) continue;
-          const origGet = old.get;
-          const val = base[key];
-          const holder = {
-            get [key]() {
-              try {
-                Reflect.apply(origGet, this, []); // 保留原生 receiver 校验（Illegal invocation）
-                return val;
-              } catch (e) { scrub(e); throw e; }
-            },
-          };
-          const get = disguise(Object.getOwnPropertyDescriptor(holder, key).get);
-          Object.defineProperty(locProto, key, { get, set: old.set, enumerable: old.enumerable, configurable: old.configurable });
-        }
-        const origLocStr = locProto.toString;
-        if (typeof origLocStr === 'function') {
-          const val = base.href;
-          const holder = {
-            toString() {
-              Reflect.apply(origLocStr, this, []);
-              return val;
-            },
-          };
-          Object.defineProperty(holder.toString, 'length', { value: origLocStr.length });
-          install(locProto, 'toString', wrapFn(holder.toString));
-        }
-      }
-
-      const resolveUrl = (val) => {
-        if (typeof val !== 'string' || /^[\x00-\x20]*[a-zA-Z][a-zA-Z\d+.-]*:/.test(val)) return val;
-        try { return new NativeURL(val, base).href; } catch (e) { return val; }
-      };
-
-      const wgsProto = win.WorkerGlobalScope && win.WorkerGlobalScope.prototype;
-      const fnHost = (key) => (wgsProto && Object.prototype.hasOwnProperty.call(wgsProto, key))
-        ? wgsProto
-        : (Object.prototype.hasOwnProperty.call(win, key) ? win : null);
-
-      const impHost = fnHost('importScripts');
-      if (impHost && typeof impHost.importScripts === 'function') {
-        const origImp = impHost.importScripts;
-        const holder = {
-          importScripts() {
-            const args = [];
-            for (let i = 0; i < arguments.length; i++) args[i] = resolveUrl(arguments[i]);
-            return Reflect.apply(origImp, this, args);
-          },
-        };
-        Object.defineProperty(holder.importScripts, 'length', { value: origImp.length });
-        install(impHost, 'importScripts', wrapFn(holder.importScripts));
-      }
-
-      const wrapUrlMethod = (target, key, idx) => {
-        const orig = target && target[key];
-        if (typeof orig !== 'function') return;
-        const holder = {
-          [key]() {
-            if (arguments.length <= idx) return Reflect.apply(orig, this, arguments);
-            const args = [];
-            for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-            args[idx] = resolveUrl(args[idx]);
-            return Reflect.apply(orig, this, args);
-          },
-        };
-        Object.defineProperty(holder[key], 'length', { value: orig.length });
-        install(target, key, wrapFn(holder[key]));
-      };
-      wrapUrlMethod(fnHost('fetch'), 'fetch', 0);
-      wrapUrlMethod(win.XMLHttpRequest && win.XMLHttpRequest.prototype, 'open', 1);
-
-      for (const name of ['Request', 'WebSocket', 'EventSource', 'Worker']) {
-        const Native = win[name];
-        if (typeof Native !== 'function') continue;
-        const Fake = { [name]: function () {
-          try {
-            if (!new.target) return Reflect.apply(Native, this, arguments);
-            if (arguments.length === 0) return Reflect.construct(Native, arguments, new.target);
-            const args = [];
-            for (let i = 0; i < arguments.length; i++) args[i] = arguments[i];
-            args[0] = resolveUrl(args[0]);
-            return Reflect.construct(Native, args, new.target);
-          } catch (e) { scrub(e); throw e; }
-        } }[name];
-        wrapConstructor(win, name, Native, Fake);
-      }
-    }
 
     // ---------- Function.prototype.toString：被替换的函数显示成原生 ----------
 
@@ -1123,473 +936,21 @@
       const nativeFnToString = win.Function.prototype.toString;
       const holder = {
         toString() {
-          const s = shared.sources.get(this);
+          const s = sources.get(this);
           return s !== undefined ? s : Reflect.apply(nativeFnToString, this, []);
         },
       };
-      install(win.Function.prototype, 'toString', wrapFn(holder.toString));
+      install(win.Function.prototype, 'toString', disguise(holder.toString));
     }
   }
 
   // ======================================================================
-  // 五、iframe 与 Worker
+  // 五、入口
   // ======================================================================
 
-  /** 给同源 iframe 补丁：getter 钩子 + 同步 DOM 插入钩子 + MutationObserver，尽力而为 */
-  function hookFrames(win, tz, shared, getWorkerSource, blobState) {
-    const proto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
-    if (!proto || shared.hooked.has(proto)) return;
-    shared.hooked.add(proto);
-    const foreign = win.Function.prototype !== Function.prototype;
-    const scrubErr = (e) => { if (shared.scrub) shared.scrub(e, win); };
-
-    function patchWindow(w) {
-      try {
-        if (!w) return;
-        // 带真实主机名的同源 iframe 已由 manifest 的 all_frames: true 在 document_start 独立注入，避免重复补丁和重复挂 observer
-        if (w.location && w.location.hostname) return;
-        patchRealm(w, tz, shared); // 跨域 iframe 访问 w.location / w.Date 会抛 SecurityError，直接放弃
-        if (getWorkerSource) hookWorkers(w, shared, getWorkerSource, blobState);
-        hookFrames(w, tz, shared, getWorkerSource, blobState); // iframe 里面再嵌的 iframe 也处理
-      } catch (e) { /* 跨域或已销毁，忽略 */ }
-    }
-
-    // 1) 读 contentWindow / contentDocument 时顺手打补丁
-    let origContentWindowGet = null;
-    for (const key of ['contentWindow', 'contentDocument']) {
-      const desc = Object.getOwnPropertyDescriptor(proto, key);
-      if (!desc || !desc.get) continue;
-      const origGet = desc.get;
-      if (key === 'contentWindow') origContentWindowGet = origGet;
-      const holder = {
-        get [key]() {
-          try {
-            const v = Reflect.apply(origGet, this, []);
-            patchWindow(key === 'contentWindow' ? v : v && v.defaultView);
-            return v;
-          } catch (e) { scrubErr(e); throw e; }
-        },
-      };
-      const newGet = Object.getOwnPropertyDescriptor(holder, key).get; // name 为 'get contentWindow'
-      if (foreign) Object.setPrototypeOf(newGet, win.Function.prototype);
-      shared.sources.set(newGet, 'function ' + newGet.name + '() { [native code] }');
-      Object.defineProperty(proto, key, { get: newGet, set: desc.set, enumerable: desc.enumerable, configurable: desc.configurable });
-    }
-
-    // 2) 同步 DOM 插入钩子：避免 appendChild(iframe) 等插入后立刻读 window[window.length - 1] 绕过异步 MutationObserver；
-    //    通过 win.length 前后对比做快速路径，非 iframe 插入零遍历零分配
-    const lenDesc = Object.getOwnPropertyDescriptor(win, 'length');
-    const origLenGet = lenDesc && lenDesc.get;
-    const getFrameCount = origLenGet
-      ? () => Reflect.apply(origLenGet, win, [])
-      : () => (typeof win.length === 'number' ? win.length : 0);
-    const seenWins = new WeakSet();
-    const hasIframeArg = (args, firstOnly) => {
-      const n = firstOnly ? (args.length ? 1 : 0) : args.length;
-      for (let i = 0; i < n; i++) {
-        if (args[i] && args[i].localName === 'iframe') return true;
-      }
-      return false;
-    };
-    const patchFrames = (count) => {
-      for (let i = 0; i < count; i++) {
-        const w = win[i];
-        if (w && !seenWins.has(w)) {
-          seenWins.add(w);
-          patchWindow(w);
-        }
-      }
-    };
-    const wrapInsert = (target, key, isReplace) => {
-      const desc = target && Object.getOwnPropertyDescriptor(target, key);
-      const orig = desc && desc.value;
-      if (typeof orig !== 'function' || (!desc.writable && !desc.configurable)) return;
-      const firstOnly = key === 'replaceChild';
-      const holder = {
-        [key]() {
-          const before = getFrameCount();
-          let ret;
-          try { ret = Reflect.apply(orig, this, arguments); }
-          catch (e) { scrubErr(e); throw e; }
-          try {
-            const after = getFrameCount();
-            if (after > before || (isReplace && after > 0 && hasIframeArg(arguments, firstOnly))) patchFrames(after);
-          } catch (e) { /* 补丁检查失败不影响页面 DOM 操作 */ }
-          return ret;
-        },
-      };
-      const fn = holder[key];
-      Object.defineProperty(fn, 'length', { value: orig.length });
-      if (foreign) Object.setPrototypeOf(fn, win.Function.prototype);
-      shared.sources.set(fn, 'function ' + key + '() { [native code] }');
-      Object.defineProperty(target, key, {
-        value: fn, writable: desc.writable, enumerable: desc.enumerable, configurable: desc.configurable,
-      });
-    };
-    const NodeProto = win.Node && win.Node.prototype;
-    for (const [k, rep] of [['appendChild', false], ['insertBefore', false], ['replaceChild', true]]) {
-      wrapInsert(NodeProto, k, rep);
-    }
-    const ElemProto = win.Element && win.Element.prototype;
-    for (const [k, rep] of [['append', false], ['prepend', false], ['before', false], ['after', false], ['replaceWith', true], ['insertAdjacentElement', false], ['insertAdjacentHTML', false]]) {
-      wrapInsert(ElemProto, k, rep);
-    }
-    // HTML 字符串写入：innerHTML / outerHTML 的 setter 只在 frame 数增加时同步补丁；值（含 TrustedHTML）原样交给原生，不解析字符串。
-    // 等量替换（原有 1 个 iframe 又被替换成 1 个）不增加 frame 数，仍靠下面的 MutationObserver
-    const wrapHtmlSetter = (target, key) => {
-      const desc = target && Object.getOwnPropertyDescriptor(target, key);
-      const origSet = desc && desc.set;
-      if (typeof origSet !== 'function' || !desc.configurable) return;
-      const holder = {
-        set [key](v) {
-          const before = getFrameCount();
-          try { Reflect.apply(origSet, this, arguments); }
-          catch (e) { scrubErr(e); throw e; }
-          try {
-            const after = getFrameCount();
-            if (after > before) patchFrames(after);
-          } catch (e) { /* 补丁检查失败不影响页面 DOM 操作 */ }
-        },
-      };
-      const newSet = Object.getOwnPropertyDescriptor(holder, key).set; // name 为 'set innerHTML'
-      if (foreign) Object.setPrototypeOf(newSet, win.Function.prototype);
-      shared.sources.set(newSet, 'function ' + newSet.name + '() { [native code] }');
-      Object.defineProperty(target, key, { get: desc.get, set: newSet, enumerable: desc.enumerable, configurable: desc.configurable });
-    };
-    wrapHtmlSetter(ElemProto, 'innerHTML');
-    wrapHtmlSetter(ElemProto, 'outerHTML');
-
-    // 3) iframe 插入文档兜底（覆盖等量替换、ShadowRoot.innerHTML、解析期插入等，about:blank 此时已有 window）
-    const getCW = (f) => (origContentWindowGet ? Reflect.apply(origContentWindowGet, f, []) : f.contentWindow);
-    const scan = (node) => {
-      if (!node || node.nodeType !== 1) return;
-      if (node.tagName === 'IFRAME') { patchWindow(getCW(node)); return; }
-      if (!node.firstElementChild || !node.getElementsByTagName) return;
-      for (const f of node.getElementsByTagName('iframe')) patchWindow(getCW(f));
-    };
-    const observeDoc = (doc) => {
-      try {
-        new win.MutationObserver((records) => {
-          for (const r of records) for (const n of r.addedNodes) scan(n);
-        }).observe(doc, { childList: true, subtree: true });
-        scan(doc.documentElement);
-      } catch (e) { /* 文档不可用，跳过 */ }
-    };
-    observeDoc(win.document);
-    // 浏览器把初始 about:blank iframe 导航到同源 URL 时会复用同一个 Window；登记其 Date.prototype 供同源子帧认领，避免二次补丁
-    if (shared.childDocs && typeof window !== 'undefined' && win !== window && win.Date && win.Date.prototype) {
-      shared.childDocs.set(win.Date.prototype, observeDoc);
-    }
-  }
-
-  /** 把补丁源码生成成可以放进 Worker 的脚本文本；wholeScript=true 表示整份 Worker 脚本都是外层包装（用户代码在外部 URL），workerHref 为同源脚本原 URL */
-  function buildWorkerPatchSource(tz, patchFnSource, wholeScript, workerHref) {
-    const lines = wholeScript ? 1e9 : patchFnSource.split('\n').length;
-    const cfg = workerHref
-      ? '{ workerLines: ' + lines + ', workerHref: ' + JSON.stringify(workerHref) + ' }'
-      : '{ workerLines: ' + lines + ' }';
-    return '(' + patchFnSource + ')(self, ' + JSON.stringify(tz) + ', ' + cfg + ');\n';
-  }
-
-  // Worker 包装能力位掩码（与 src/background.js 保持一致）：
-  // 1 = 允许创建 blob: Worker（classic blob 直接拼接）；2 = 允许内部加载同源脚本；
-  // 4 = 允许内部加载 blob: 脚本；8 = 允许创建 data: Worker（data: 原协议拼接）
-  const CAP_BLOB_CONCAT = 1;
-  const CAP_SAME_ORIGIN = 2;
-  const CAP_BLOB_IMPORT = 4;
-  const CAP_DATA_URL = 8;
-  const CAP_ALL = CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT | CAP_DATA_URL;
-  const MAX_DATA_URL = 2000000;
-  const CSP_REQ = 'v8m2qk7r.cq';
-  const CSP_PING = 'v8m2qk7r.cp';
-  const CSP_RES = 'v8m2qk7r.cr';
-
-  /** 将 data: JS Worker URL 拼上补丁后保持原 JS MIME 与 data: 协议返回（支持普通与 base64；非 UTF-8 字符集、超 2 MiB 或非 JS MIME 返回 null） */
-  function composeDataWorkerUrl(href, patchSource, URLCtor, atobFn) {
-    const comma = href.indexOf(',');
-    if (comma === -1) return null;
-    const meta = href.slice(5, comma);
-    const parts = meta.split(';');
-    const mime = parts[0].trim().toLowerCase();
-    if (!/^(?:text|application)\/(?:x-)?(?:java|ecma)script$/.test(mime)) return null;
-    const isBase64 = parts.length > 1 && /^\s*base64\s*$/i.test(parts[parts.length - 1]);
-    const params = parts.slice(1, isBase64 ? -1 : parts.length);
-    let hasUtf8 = false;
-    for (const raw of params) {
-      const p = raw.trim();
-      if (!p) continue;
-      const cm = p.match(/^charset\s*=\s*"?([^"\s;]+)"?$/i);
-      if (cm) {
-        const cs = cm[1].toLowerCase();
-        if (cs !== 'utf-8' && cs !== 'utf8' && cs !== 'us-ascii' && cs !== 'ascii') return null;
-        if (cs === 'utf-8' || cs === 'utf8') hasUtf8 = true;
-      }
-    }
-    let body = href.slice(comma + 1);
-    let result = 'data:' + mime + (hasUtf8 ? ';charset=utf-8' : '') + ',' + encodeURIComponent(patchSource + '\n');
-    if (!isBase64) {
-      result += body;
-    } else {
-      if (typeof atobFn !== 'function') return null;
-      const hash = body.indexOf('#');
-      if (hash !== -1) body = body.slice(0, hash);
-      body = body.replace(/%([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-      let bytes;
-      try { bytes = atobFn(body); } catch (e) { return null; }
-      const HEX = '0123456789ABCDEF';
-      const chunks = [];
-      let chunk = '';
-      for (let i = 0; i < bytes.length; i++) {
-        const c = bytes.charCodeAt(i);
-        if (c < 0x21 || c === 0x23 || c === 0x25 || c >= 0x7f) {
-          chunk += '%' + HEX.charAt(c >> 4) + HEX.charAt(c & 15);
-        } else {
-          chunk += bytes.charAt(i);
-        }
-        if (chunk.length >= 8192) { chunks.push(chunk); chunk = ''; }
-      }
-      chunks.push(chunk);
-      result += chunks.join('');
-    }
-    try { return new URLCtor(result).href.length > MAX_DATA_URL ? null : result; }
-    catch (e) { return null; }
-  }
-
-  /** 检查 <meta http-equiv="Content-Security-Policy"> 允许的 Worker 包装能力位掩码 0..15 */
-  function metaCspCaps(doc) {
-    let caps = CAP_ALL;
-    try {
-      const metas = doc && doc.querySelectorAll && doc.querySelectorAll('meta[http-equiv="content-security-policy" i]');
-      if (!metas || !metas.length) return caps;
-      for (const meta of metas) {
-        const content = (meta.getAttribute && meta.getAttribute('content')) || '';
-        for (const policy of content.split(',')) {
-          const dirs = Object.create(null);
-          for (const raw of policy.split(';')) {
-            const t = raw.trim();
-            if (!t) continue;
-            const sp = t.search(/\s/);
-            const name = (sp === -1 ? t : t.slice(0, sp)).toLowerCase();
-            if (!(name in dirs)) dirs[name] = sp === -1 ? '' : t.slice(sp + 1);
-          }
-          if ('require-trusted-types-for' in dirs) return 0;
-          const workerEff = dirs['worker-src'] ?? dirs['child-src'] ?? dirs['script-src'] ?? dirs['default-src'];
-          if (workerEff !== undefined) {
-            if (!/(?:^|\s)blob:(?:\s|$)/i.test(workerEff)) caps &= ~(CAP_BLOB_CONCAT | CAP_SAME_ORIGIN | CAP_BLOB_IMPORT);
-            if (!/(?:^|\s)data:(?:\s|$)/i.test(workerEff)) caps &= ~CAP_DATA_URL;
-          }
-          if (!caps) return 0;
-          const scriptEff = dirs['script-src-elem'] ?? dirs['script-src'] ?? dirs['default-src'];
-          if (scriptEff !== undefined) {
-            if (!/(?:^|\s)(?:'self'|'strict-dynamic'|\*)(?:\s|$)/i.test(scriptEff)) caps &= ~CAP_SAME_ORIGIN;
-            if (!/(?:^|\s)(?:blob:|'strict-dynamic')(?:\s|$)/i.test(scriptEff)) caps &= ~CAP_BLOB_IMPORT;
-          }
-        }
-      }
-    } catch (e) { return 0; }
-    return caps;
-  }
-
-  /** 通过 status.js 向后台查询 webRequest 预检好的 Worker CSP 能力，不主动触发任何页面 CSP / Trusted Types 报错 */
-  function requestWorkerCsp(win) {
-    // 收到后台响应前（或 SW 缓存未经过 webRequest）只保留不依赖 script-src 且保持原协议的 blob/data 直接拼接
-    const state = { caps: CAP_BLOB_CONCAT | CAP_DATA_URL, doc: win.document || null };
-    try {
-      const doc = win.document;
-      const NativeCustomEvent = win.CustomEvent;
-      if (!doc || typeof doc.addEventListener !== 'function' || typeof doc.dispatchEvent !== 'function' || typeof NativeCustomEvent !== 'function') {
-        return state;
-      }
-      doc.addEventListener(CSP_RES, (e) => {
-        if (e && typeof e.detail === 'string' && /^(?:[0-9]|1[0-5])$/.test(e.detail)) state.caps = Number(e.detail);
-      }, { once: true });
-      // 先主动问一次：若 status.js 已先运行会 preventDefault() 并去查后台；否则等 status.js 发 CSP_PING 再回一声
-      if (doc.dispatchEvent(new NativeCustomEvent(CSP_REQ, { cancelable: true }))) {
-        doc.addEventListener(CSP_PING, (e) => {
-          if (e && typeof e.preventDefault === 'function') e.preventDefault();
-        }, { once: true });
-      }
-    } catch (e) { /* 查询失败时保持安全默认 */ }
-    return state;
-  }
-
-  /** 包装 Worker 构造函数：按 CSP 能力将同源与 blob: 脚本用 Blob 包一层，先跑补丁再加载原脚本 */
-  function hookWorkers(win, shared, getPatchSource, blobState) {
-    const RealWorker = win.Worker;
-    const wProto = RealWorker && RealWorker.prototype;
-    const URLCtor = win.URL;
-    if (typeof RealWorker !== 'function' || !wProto || !URLCtor || shared.hooked.has(wProto)) return blobState || null;
-    shared.hooked.add(wProto);
-
-    const origCreate = URLCtor.createObjectURL;
-    const origRevoke = URLCtor.revokeObjectURL;
-    const origSetTimeout = win.setTimeout;
-    const origAtob = win.atob;
-    if (typeof origCreate !== 'function' || typeof origRevoke !== 'function') return blobState || null;
-    const foreign = win.Function.prototype !== Function.prototype;
-    const scrubErr = (e) => { if (shared.scrub) shared.scrub(e, win); };
-    const BlobCtor = win.Blob;
-
-    // about:blank / srcdoc iframe 的 location.origin 是 'null'，win.origin 才是真实源
-    const getOrigin = () => (win.origin && win.origin !== 'null') ? win.origin : (win.location && win.location.origin);
-    // 向后台获取 webRequest 预检的 CSP 能力；about:blank / srcdoc iframe 复用父级状态；不透明源无需查询
-    const initOrigin = getOrigin();
-    const state = blobState || (initOrigin && initOrigin !== 'null'
-      ? requestWorkerCsp(win)
-      : { caps: CAP_BLOB_CONCAT | CAP_DATA_URL, doc: win.document || null });
-
-    // 记录页面创建的 JS Blob（上限 64 条，revoke 时同步删），classic blob: Worker 可直接拼接 [patch, origBlob]
-    // 避开 worker-src blob: + script-src 'self' 时 importScripts(blob:) 被 script-src 拦住的问题
-    const trackedBlobs = new Map();
-    const createDesc = Object.getOwnPropertyDescriptor(URLCtor, 'createObjectURL');
-    if (createDesc && (createDesc.writable || createDesc.configurable)) {
-      const holder = {
-        createObjectURL(obj) {
-          let url;
-          try { url = Reflect.apply(origCreate, this, arguments); }
-          catch (e) { scrubErr(e); throw e; }
-          if (typeof url === 'string' && BlobCtor && obj instanceof BlobCtor && (!obj.type || /javascript|ecmascript/i.test(obj.type))) {
-            if (trackedBlobs.size >= 64) trackedBlobs.delete(trackedBlobs.keys().next().value);
-            trackedBlobs.set(url, obj);
-          }
-          return url;
-        },
-      };
-      const fakeCreate = holder.createObjectURL;
-      if (foreign) Object.setPrototypeOf(fakeCreate, win.Function.prototype);
-      shared.sources.set(fakeCreate, 'function createObjectURL() { [native code] }');
-      Object.defineProperty(URLCtor, 'createObjectURL', {
-        value: fakeCreate,
-        writable: createDesc.writable, enumerable: createDesc.enumerable, configurable: createDesc.configurable,
-      });
-    }
-
-    // 对走 import()/importScripts() 的 blobUrl 延迟撤销，避免页面立刻 revokeObjectURL 导致异步加载失败
-    const deferredRevokes = new Map();
-    const revokeDesc = Object.getOwnPropertyDescriptor(URLCtor, 'revokeObjectURL');
-    if (revokeDesc && (revokeDesc.writable || revokeDesc.configurable)) {
-      const holder = {
-        revokeObjectURL(url) {
-          try {
-            if (arguments.length > 0) {
-              const key = `${url}`;
-              trackedBlobs.delete(key);
-              if (deferredRevokes.has(key)) {
-                deferredRevokes.set(key, true);
-                return;
-              }
-            }
-            return Reflect.apply(origRevoke, this, arguments);
-          } catch (e) { scrubErr(e); throw e; }
-        },
-      };
-      const fakeRevoke = holder.revokeObjectURL;
-      if (foreign) Object.setPrototypeOf(fakeRevoke, win.Function.prototype);
-      shared.sources.set(fakeRevoke, 'function revokeObjectURL() { [native code] }');
-      Object.defineProperty(URLCtor, 'revokeObjectURL', {
-        value: fakeRevoke,
-        writable: revokeDesc.writable, enumerable: revokeDesc.enumerable, configurable: revokeDesc.configurable,
-      });
-    }
-
-    const FakeWorker = function Worker(scriptURL) {
-      try {
-        if (!new.target) return Reflect.apply(RealWorker, this, arguments); // 让原生去报 "requires 'new'"
-        if (arguments.length === 0) return Reflect.construct(RealWorker, arguments, new.target); // 让原生去报 "1 argument required"
-        // 页面传了 TrustedScriptURL 或注册了 default policy 说明启用了 Trusted Types，直接走原生避免拦截报错
-        const tt = win.trustedTypes;
-        if (tt && ((typeof tt.isScriptURL === 'function' && tt.isScriptURL(scriptURL)) || tt.defaultPolicy)) {
-          return Reflect.construct(RealWorker, arguments, new.target);
-        }
-        const options = arguments[1];
-        let blobUrl = null;
-        try {
-          const abs = new URLCtor(`${scriptURL}`, win.document.baseURI);
-          let caps = state.caps;
-          if (caps) caps &= metaCspCaps(win.document);
-          if (caps && state.doc && state.doc !== win.document) caps &= metaCspCaps(state.doc);
-          if (abs.protocol === 'data:') {
-            if ((caps & CAP_DATA_URL) !== 0) {
-              const patchSource = typeof getPatchSource === 'function' ? getPatchSource(false) : getPatchSource;
-              const atobFn = typeof origAtob === 'function' ? (s) => Reflect.apply(origAtob, win, [s]) : null;
-              const dataUrl = composeDataWorkerUrl(abs.href, patchSource, URLCtor, atobFn);
-              if (dataUrl) return Reflect.construct(RealWorker, [dataUrl, options], new.target);
-            }
-          } else {
-            const isBlob = abs.protocol === 'blob:';
-            const isModule = !!(options && options.type === 'module');
-            const origBlob = isBlob && !isModule ? trackedBlobs.get(abs.href) : null;
-            const winOrigin = getOrigin();
-            const isSameOrigin = !isBlob && !!winOrigin && winOrigin !== 'null' && abs.origin === winOrigin;
-            const canWrap = origBlob
-              ? (caps & CAP_BLOB_CONCAT) !== 0
-              : isBlob
-                ? (caps & (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)) === (CAP_BLOB_CONCAT | CAP_BLOB_IMPORT)
-                : isSameOrigin && (caps & (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN)) === (CAP_BLOB_CONCAT | CAP_SAME_ORIGIN);
-            if (canWrap) {
-              const patchSource = typeof getPatchSource === 'function' ? getPatchSource(!origBlob, isSameOrigin ? abs.href : null) : getPatchSource;
-              let parts;
-              if (origBlob) {
-                parts = [patchSource, origBlob];
-              } else {
-                // module worker 用 await import() 会异步挂起，先暂存期间到达的 message 事件，加载完再重放
-                const loader = isModule
-                  ? 'const __q=[],__c=e=>{e.stopImmediatePropagation();__q.push(e);};self.addEventListener("message",__c);'
-                    + 'try{await import(' + JSON.stringify(abs.href) + ');}finally{self.removeEventListener("message",__c);'
-                    + 'for(const e of __q)self.dispatchEvent(new MessageEvent("message",{data:e.data,origin:e.origin,lastEventId:e.lastEventId,source:e.source,ports:[...e.ports]}));}\n'
-                  : 'importScripts(' + JSON.stringify(abs.href) + ');\n';
-                parts = [patchSource + loader];
-              }
-              blobUrl = origCreate.call(URLCtor, new BlobCtor(parts, { type: 'text/javascript' }));
-              const w = Reflect.construct(RealWorker, [blobUrl, options], new.target);
-              if (typeof origSetTimeout === 'function') {
-                if (isBlob && !origBlob && !deferredRevokes.has(abs.href)) {
-                  deferredRevokes.set(abs.href, false);
-                  origSetTimeout.call(win, () => {
-                    const shouldRevoke = deferredRevokes.get(abs.href);
-                    deferredRevokes.delete(abs.href);
-                    if (shouldRevoke) origRevoke.call(URLCtor, abs.href);
-                  }, 30000);
-                }
-                origSetTimeout.call(win, () => origRevoke.call(URLCtor, blobUrl), 30000);
-              }
-              return w;
-            }
-          }
-        } catch (e) {
-          if (blobUrl) try { origRevoke.call(URLCtor, blobUrl); } catch (_) { /* 忽略 */ }
-        }
-        return Reflect.construct(RealWorker, arguments, new.target);
-      } catch (e) { scrubErr(e); throw e; }
-    };
-    Object.setPrototypeOf(FakeWorker, Object.getPrototypeOf(RealWorker));
-    Object.defineProperty(FakeWorker, 'prototype', {
-      value: RealWorker.prototype, writable: false, enumerable: false, configurable: false,
-    });
-    Object.defineProperty(RealWorker.prototype, 'constructor', {
-      value: FakeWorker, writable: true, enumerable: false, configurable: true,
-    });
-    shared.sources.set(FakeWorker, 'function Worker() { [native code] }');
-    Object.defineProperty(win, 'Worker', {
-      value: FakeWorker, writable: true, enumerable: false, configurable: true,
-    });
-    return state;
-  }
-
-  // ======================================================================
-  // 六、入口
-  // ======================================================================
-
-  // 状态问答与复用 Window 认领事件名（const 不会提升，必须放在入口调用之前）
+  // 状态问答事件名（const 不会提升，必须放在入口调用之前）
   const STATUS_REQ = 'v8m2qk7r.q';
   const STATUS_RES = 'v8m2qk7r.r';
-  const REALM_SYNC = 'v8m2qk7r.rs';
-
-  const nativeFnToString = Function.prototype.toString; // 补丁前先留着，用来取 patchRealm 的源码
-  const EXT_ORIGIN = (() => {
-    const m = (new Error().stack || '').match(/chrome-extension:\/\/[^/\s):]+/);
-    return m ? m[0] : '';
-  })();
 
   // 测试钩子：测试脚本在 vm 里先放一个 __GEO_LOCALE_TEST__ 对象，这里把内部函数交出去
   const isTest = typeof __GEO_LOCALE_TEST__ === 'object' && __GEO_LOCALE_TEST__;
@@ -1597,29 +958,9 @@
   const COMPILED_RULES = parseRules(RULES);
   if (isTest) {
     Object.assign(__GEO_LOCALE_TEST__, {
-      RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, hookFrames, hookWorkers,
-      metaCspCaps, composeDataWorkerUrl, buildStatusLabel, installStatusResponder,
-      buildWorkerPatchSource: (tz, wholeScript, workerHref) => buildWorkerPatchSource(tz, nativeFnToString.call(patchRealm), wholeScript, workerHref),
+      RULES, COMPILED_RULES, parseRules, parseRule, resolvePolicy, patchRealm, buildStatusLabel, installStatusResponder,
     });
     if (__GEO_LOCALE_TEST__.noInstall) return;
-  }
-
-  /** 检测本 iframe 是否由同源祖先在初始 about:blank 阶段补丁并复用 Window；是则把新 document 交给祖先的 MutationObserver 并跳过二次补丁 */
-  function claimReusedRealm() {
-    if (typeof window === 'undefined' || window !== globalThis || window.top === window) return false;
-    const NativeCE = typeof CustomEvent === 'function' ? CustomEvent : null;
-    if (!NativeCE) return false;
-    const dispatch = typeof EventTarget === 'function' && EventTarget.prototype && EventTarget.prototype.dispatchEvent;
-    let p = window.parent;
-    while (p) {
-      try {
-        const ev = new NativeCE(REALM_SYNC, { detail: { proto: Date.prototype, doc: document }, cancelable: true });
-        if (dispatch ? !Reflect.apply(dispatch, p, [ev]) : !p.dispatchEvent(ev)) return true;
-        if (p === p.parent) break;
-        p = p.parent;
-      } catch (e) { break; }
-    }
-    return false;
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
@@ -1627,52 +968,18 @@
   const tz = policy.mode === 'SPOOF' ? policy.tz : null;
   let applied = false; // 是否真的打上了补丁
   if (tz) {
-    if (claimReusedRealm()) {
+    try {
+      patchRealm(globalThis, tz);
       applied = true;
-    } else {
-      const shared = { sources: new WeakMap(), realms: new WeakSet(), hooked: new WeakSet(), childDocs: new WeakMap(), extOrigin: EXT_ORIGIN };
-      try {
-        patchRealm(globalThis, tz, shared);
-        applied = true;
-      } catch (e) {
-        console.warn('[Geo Locale] 补丁失败:', e);
-      }
-      if (applied && typeof window !== 'undefined' && window === globalThis) {
-        // 懒生成 Worker 补丁源码：只在实际调用 new Worker() 时才序列化 patchRealm，避免每个页面/iframe 启动都拷贝一份源码
-        let patchFnSrc = null, workerConcatSrc = null, workerLoaderSrc = null;
-        const getWorkerSource = PATCH_WORKERS
-          ? (wholeScript, workerHref) => {
-            if (workerHref) {
-              return buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), wholeScript, workerHref);
-            }
-            return wholeScript
-              ? (workerLoaderSrc || (workerLoaderSrc = buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), true)))
-              : (workerConcatSrc || (workerConcatSrc = buildWorkerPatchSource(tz, patchFnSrc || (patchFnSrc = nativeFnToString.call(patchRealm)), false)));
-          }
-          : null;
-        const blobState = getWorkerSource ? hookWorkers(window, shared, getWorkerSource) : null;
-        if (PATCH_IFRAMES) {
-          hookFrames(window, tz, shared, getWorkerSource, blobState);
-          try {
-            window.addEventListener(REALM_SYNC, (ev) => {
-              if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation();
-              const d = ev && ev.detail;
-              const observe = d && shared.childDocs.get(d.proto);
-              if (!observe) return;
-              shared.childDocs.delete(d.proto);
-              ev.preventDefault();
-              if (d.doc) observe(d.doc);
-            }, { capture: true });
-          } catch (e) { /* 忽略 */ }
-        }
-      }
+    } catch (e) {
+      console.warn('[Geo Locale] 补丁失败:', e);
     }
   }
   // 无论哪种情况，都回答状态脚本的询问（见下）
   installStatusResponder(buildStatusLabel(policy, applied));
 
   // ======================================================================
-  // 七、状态应答（给 src/status.js 用，它把状态转给后台，设置工具栏图标颜色）
+  // 六、状态应答（给 src/status.js 用，它把状态转给后台，设置工具栏图标颜色）
   //
   // 本文件在页面主环境（world: MAIN）运行，补丁才能改到页面真正的 Date / Intl，但用不了 chrome.* API，
   // 所以由隔离环境的 src/status.js 来问。
@@ -1705,46 +1012,21 @@
   // ======================================================================
   // 已知限制
   // ======================================================================
-  // 1. Worker / SharedWorker / ServiceWorker：
-  //    PATCH_WORKERS = true（默认）时，在 SPOOF 站点会把同源及 blob: 的专用 Worker 用 Blob 包一层，
-  //    data: 专用 Worker 保持 data: 协议拼接补丁（超 Chrome ~2 MiB URL 上限时回退原生），
-  //    使 Worker 里的时区和页面一致；国内/内网 DIRECT 站点不做任何补丁。
-  //    后台通过 webRequest 只读预检响应头里的 CSP / Trusted Types，页面内同步校验 <meta> CSP，
-  //    受限时自动回退原生且不产生控制台 / 扩展拦截报错；后台预检结果异步返回前（页面最早期同步创建的）
-  //    或离线 Service Worker 缓存等未经过 webRequest 的同源 Worker 会保守回退原生（跑在系统真实时区）。
-  //    副作用：同源 Worker 被 blob: 包装后会还原 self.location 与常用相对 URL 解析（importScripts / fetch / Request /
-  //    XMLHttpRequest.open / WebSocket / EventSource / Worker；若脚本地址发生 HTTP 重定向，仍按请求时的原 URL）；
-  //    blob: Worker 的 self.location 会变成新的 blob: 地址，data: Worker 的 self.location.href 会包含拼接的
-  //    补丁源码（保留原 JS MIME 与 utf-8，去掉 ;base64 等参数；非 UTF-8 字符集回退原生），classic blob:/data: Worker 开头的
-  //    "use strict" 会失效，data: module Worker 若有静态外链 import 会在顶层补丁之前执行（可在顶部设 PATCH_WORKERS = false 关闭）。
-  //    SharedWorker 和 ServiceWorker（脚本由浏览器按注册地址加载）不处理；
-  //    Worker 里再创建的嵌套 Worker 也不处理。
-  // 2. iframe：只能处理同源的。跨域 iframe 访问不到它的 window，只能靠浏览器在那个 frame
-  //    里按它自己的域名再跑一次本脚本（manifest 里 all_frames: true，默认会跑）。
-  //    动态创建的 about:blank / srcdoc iframe 靠同步 DOM 插入钩子、contentWindow getter 与 MutationObserver 补；
-  //    若初始 about:blank iframe 随后导航到同源 URL 并复用 Window，子帧会认领已有补丁并沿用父页的 webRequest Worker CSP 判定
-  //    （子页自身的 <meta> CSP 仍会动态校验，但子页 HTTP 响应头 CSP 若比父页更严，Worker 仍可能被拦截）。
-  //    Element 的 innerHTML / outerHTML 只在 frame 数增加时同步补丁：等量或减少替换（如容器里原有 1 个 iframe，
-  //    又被 innerHTML 换成 1 个）之后立刻读 window.frames[i] 拿到的是未补丁的新 window，要等 MutationObserver；
-  //    ShadowRoot 的 innerHTML、setHTMLUnsafe、Range.insertNode、document.write 写入的 iframe 也没有同步钩子。
-  //    页面自己往 innerHTML 等写入未经 Trusted Types 处理的字符串被拦截时，调用栈顶是本脚本，Chrome 可能记成扩展报错。
-  //    sandbox="allow-scripts" 匿名沙箱 iframe 及 window.open 弹出的空白窗口不一定覆盖。
-  // 3. Function.prototype.toString 与错误堆栈伪装：
-  //    被替换的函数在 toString / Function.prototype.toString.call 下显示 "function xxx() { [native code] }"，
-  //    name、length、没有 prototype、不能 new、属性描述符都和原生一致；包装函数同步抛错时会从 Error.stack 剔除本扩展或 Worker
-  //    补丁栈帧，不拦截重发 window ErrorEvent（避免 isTrusted 变 false）。
-  //    已知边界：页面自定义了 Error.prepareStackTrace 时会跳过栈清理（避免破坏自定义返回值与 Error 属性顺序，扩展栈帧会暴露）；
-  //    调用栈深度超过 V8 默认 10 帧（Error.stackTraceLimit）时，剔除包装帧后最多会比原生少 3 帧；
-  //    classic blob: / data: Worker 拼接模式里用户自身栈帧存在行号偏移，且 data: Worker 的用户帧 URL 仍包含整条 data: 地址；
-  //    另外仍骗不过未捕获异常 / 浏览器控制台级报错归属（如页面自身触发 Trusted Types 拦截）、
-  //    从未被补丁的 iframe / worker 里反查、以及引擎级别的检测（比如测各函数的调用耗时）。
-  // 4. 不带时区的字符串解析（如 '2025/01/01 10:00'）靠正则判断字符串里有没有写明时区，
+  // 1. Worker 与动态空白 iframe 不处理：
+  //    为了保持低侵入、零破坏（不改任何 DOM 原型方法、不挂 MutationObserver、不包装 Worker、不需要 webRequest 权限），
+  //    专用 Worker / SharedWorker / ServiceWorker 以及动态创建的 about:blank / srcdoc iframe 均保持系统真实时区。
+  //    带独立 URL 的 iframe 由 manifest 的 all_frames: true 按自身域名自动注入处理。
+  // 2. Function.prototype.toString 与 Error.stack：
+  //    被替换的 Date / Intl.DateTimeFormat / Temporal / Document.lastModified 函数在 toString 下显示 "[native code]"，
+  //    name、length、没有 prototype、不能 new、属性描述符均与原生一致；不清理 Error.stack，
+  //    刻意触发这些方法抛错时调用栈里仍会出现扩展路径。
+  // 3. 不带时区的字符串解析（如 '2025/01/01 10:00'）靠正则判断字符串里有没有写明时区，
   //    极少见的写法可能判错；Intl.DateTimeFormat 的 formatRange 等未特别处理，
   //    因为没写 timeZone 的实例已经被注入了目标时区，结果是对的。
   //    toString 里的时区全称取「该时区近年的标准/夏令时名称」，1970 年以前按现行规则外推夏令时，
   //    与 Chrome 在测试里逐字一致（NY、London、Lord_Howe、Kolkata、Sao_Paulo、Kathmandu），
   //    但个别时区在 1970 年以前的夏令时标记可能与 ICU 原生有出入。
-  // 5. 本脚本只改 JS 层看到的时区，不修改语言（navigator.language(s) / Intl 默认 locale / HTTP Accept-Language）；
+  // 4. 本脚本只改 JS 层看到的时区，不修改语言（navigator.language(s) / Intl 默认 locale / HTTP Accept-Language）；
   //    如需统一英文环境，请直接将浏览器默认语言设为 en-US。系统时区、HTTP 头、TCP/WebRTC 指纹等不在管辖内。
   //    页面脚本也改不到浏览器原生控件（如 <input type="date"> 的显示格式），它们仍跟随浏览器 / 系统设置。
 })();
