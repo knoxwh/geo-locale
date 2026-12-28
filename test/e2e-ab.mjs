@@ -3,7 +3,9 @@
 //   - 被钩与未钩 API 的形状：name / length / toString / prototype / 属性描述符 / 原型链 / 能否 new / 错误调用的报错类型与文案；
 //   - 真 ICU 输出：Date / Intl / Temporal / toLocale* / Document.lastModified / navigator.language(s)；
 //   - 环境：顶层、同源 URL iframe、跨域 URL iframe、严格 Trusted Types 页面（验证零 DOM/Worker 侵入与零扩展报错）。
-// 基准是原生 Chrome 直接跑在目标环境里：SPOOF 页对比 TZ=America/New_York + 同一浏览器语言的原生结果，DIRECT 页对比同一系统时区 + 同一浏览器语言（零修改）。
+// 基准是原生 Chrome 直接跑在目标环境里：SPOOF 页在 en-US 浏览器下对比 TZ=America/New_York + en-US 原生；
+// 在 zh-CN 浏览器下默认 Intl locale 被统一为 en-US，所以 locale 相关输出对比 TZ=America/New_York + en-US 原生，而 navigator.language(s)、Accept-Language、显式 locale 仍对比 zh-CN 原生；
+// DIRECT 页对比同一系统时区 + 同一浏览器语言（零修改）。
 // 期望伪装的值因此也必须与原生逐字相同；KNOWN 里是已知限制，只报告不算失败。有意外差异时退出码为 1。
 // 只连 127.0.0.1：--host-resolver-rules 把假域名映射到本机、其余域名一律解析失败，--no-proxy-server，关掉后台联网和组件更新，
 // 每次用全新的临时用户目录，不碰你自己的 Chrome 配置。扩展本身不需要任何依赖，这个脚本也只用 Node 内置模块。
@@ -24,7 +26,7 @@ const HOSTS = [SPOOF_HOST, OTHER_HOST, DIRECT_HOST, OTHER_DIRECT_HOST];
 // 已知：src/geo-locale.js 末尾「已知限制」里写明的；待修：这个脚本发现、还没修的真实差异，修好后删掉对应条目。
 const P = String.raw`^\[ext [^\]]+\] `;
 const KNOWN = [
-  [new RegExp(P + String.raw`spoof/(top|frames/[^/]+)/stackExt\.(Date|Intl\.DateTimeFormat|Temporal|Document\.prototype\.lastModified|Function\.prototype\.toString)`), '已知', '基础版不清理被补丁时区方法的 Error.stack'],
+  [new RegExp(P + String.raw`spoof/(top|frames/[^/]+)/stackExt\.(Date|Intl\.[A-Za-z]+|Temporal|Document\.prototype\.lastModified|Function\.prototype\.toString)`), '已知', '基础版不清理被补丁方法的 Error.stack'],
   [new RegExp(P + String.raw`spoof/(top|frames/[^/]+)/v\.stackTop$`), '已知', '基础版不清理 Date.prototype.toString 抛错的 Error.stack'],
   [new RegExp(P + String.raw`[^/]+/frames/same-origin-url/shape\.Temporal\.`), '已知', '旧版 V8 的 Temporal 在首次访问时按访问者 realm 创建（仅对 Chrome < 158 放行）', (ver) => ver > 0 && ver < 158],
 ];
@@ -356,14 +358,34 @@ function flatten(obj, prefix, out = {}) {
   }
   return out;
 }
-function compare(label, base, test, report, chromeMajor) {
+// zh-CN 浏览器下 SPOOF 页这些走「默认 locale」的检查项（v. 后缀）应与原生 en-US 纽约 Chrome 逐字一致
+const ENUS_LOCALE_SUBKEY = /^(?:dateFnTz|resolved(?:Hour)?|formatRange|defaultLocaleEdges|numberFormat|collator|plural|relative|list|displayNames|segmenter|temporal\.instantLocale|(?:jan|jul|y1880|y1965|y2100)\.(?:toString|toTimeString|toLocaleString|toLocaleDateString|toLocaleTimeString|full|dtf|parts|tzName\.(?:long|short|shortOffset|longOffset|shortGeneric|longGeneric)))$/;
+
+function compare(label, base, test, report, chromeMajor, enUSBase) {
   const { perf: _p1, ...ra } = base.result || {}, { perf: _p2, ...rb } = test.result || {}; // 计时不参与比较
   const a = flatten(ra, label), b = flatten(rb, label);
+  const enUSFlat = enUSBase ? flatten(enUSBase.result || {}, label) : null;
   // 控制台报错按条目集合比较（去掉端口号等）
   const ca = new Set(base.console), cb = new Set(test.console);
   for (const line of cb) if (!ca.has(line)) b[label + '/console/' + line.slice(0, 120)] = 'extra error';
   for (const line of ca) if (!cb.has(line)) b[label + '/console/' + line.slice(0, 120)] = 'missing error';
   for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (enUSFlat) {
+      const rel = key.slice(label.length + 1);
+      if (/(?:^|\/)early$/.test(rel)) {
+        // early = [timeZone, locale, offset, navigator.language, toString, toLocaleString]：除 offset 和 navigator.language 外都应对齐 en-US 原生
+        const as = String(a[key]).split(' | '), bs = String(b[key]).split(' | '), es = String(enUSFlat[key]).split(' | ');
+        if (bs.length === 6 && bs[0] === 'America/New_York' && bs[1] === 'en-US' && bs[2] === as[2] && bs[3] === as[3] && bs[4] === es[4] && bs[5] === es[5]) { report.same++; continue; }
+        report.fail.push({ key, native: a[key], ext: b[key] });
+        continue;
+      }
+      const m = rel.match(/^(?:top|frames\/[^/]+)\/v\.(.+)$/);
+      if (m && ENUS_LOCALE_SUBKEY.test(m[1])) {
+        if (b[key] === enUSFlat[key]) { report.same++; continue; }
+        report.fail.push({ key, native: enUSFlat[key], ext: b[key] });
+        continue;
+      }
+    }
     if (key.includes('/console/') ? false : a[key] === b[key]) { report.same++; continue; }
     const known = KNOWN.find(([re, , , cond]) => (!cond || cond(chromeMajor)) && re.test(key));
     (known ? report.known : report.fail).push({ key, native: a[key], ext: b[key], kind: known && known[1], why: known && known[2] });
@@ -380,7 +402,7 @@ async function main() {
   const spoofPages = [['spoof', url(SPOOF_HOST, '/ab')], ['spoof-tt', url(SPOOF_HOST, '/tt')]];
   const directPages = [['direct', url(DIRECT_HOST, '/ab')]];
   try {
-    const ENVS = [['Asia/Shanghai', 'en-US'], ['Asia/Shanghai', 'zh-CN']]; // 英文与中文 Chrome 下分别校验：SPOOF 对齐纽约 + 同语言，DIRECT 零修改
+    const ENVS = [['Asia/Shanghai', 'en-US'], ['Asia/Shanghai', 'zh-CN']]; // 英文与中文 Chrome 下分别校验：SPOOF 对齐纽约 + en-US 默认 Intl locale，DIRECT 零修改
     console.log('原生基准：TZ=America/New_York & TZ=Asia/Shanghai（en-US / zh-CN）');
     const nativeNY = {};
     const nativeDirect = {};
@@ -410,7 +432,9 @@ async function main() {
     for (const [tz, lang] of ENVS) {
       const ext = await runChrome({ tz, lang, withExt: true, pages: [...spoofPages, ...directPages] });
       const tag = `[ext ${tz} ${lang}] `;
-      for (const name of Object.keys(nativeNY[lang].pages)) compare(tag + name, nativeNY[lang].pages[name], ext.pages[name], report, chromeMajor);
+      for (const name of Object.keys(nativeNY[lang].pages)) {
+        compare(tag + name, nativeNY[lang].pages[name], ext.pages[name], report, chromeMajor, lang === 'zh-CN' ? nativeNY['en-US'].pages[name] : undefined);
+      }
       compare(tag + 'direct', nativeDirect[tz + '|' + lang].pages.direct, ext.pages.direct, report, chromeMajor);
       if (PERF) {
         console.log(`\n性能（${tz} ${lang}，ms）：\n  原生(纽约)`, JSON.stringify(nativeNY[lang].pages.spoof.result.perf), '\n  扩展      ', JSON.stringify(ext.pages.spoof.result.perf));

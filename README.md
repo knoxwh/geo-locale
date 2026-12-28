@@ -6,18 +6,20 @@ Chrome (MV3) extension that switches timezone by region, using Clash-style rules
 (`DOMAIN-SUFFIX`, `IP-CIDR`, `GEOSITE,cn`, ..., `MATCH`) in `src/geo-locale.js`:
 
 - **SPOOF** (everything else): pages see the timezone `America/New_York` (`Date`, `Intl.DateTimeFormat`,
-  `Temporal.Now`, `Temporal.Instant.prototype.toLocaleString`, `Document.prototype.lastModified`).
+  `Temporal.Now`, `Temporal.Instant.prototype.toLocaleString`, `Document.prototype.lastModified`) and the
+  `Intl` default locale `en-US` (`TARGET_LOCALE`).
 - **DIRECT** (Chinese and intranet sites): completely untouched; pages keep the system's real timezone
-  with zero native API hooks.
+  and locale with zero native API hooks.
 
-Language (`navigator.language(s)`, `Intl` default locale, `Accept-Language`) is intentionally not spoofed;
-set Chrome itself to `en-US` if you want English everywhere natively. Plain JavaScript, no build step.
-Ported from the Tampermonkey userscript "Fake Timezone" v2.3.
+On SPOOF pages, `Intl` default locale (also the default of `Date.prototype.toLocale*`, `Temporal.Instant.prototype.toLocaleString`,
+and `Date.prototype.toString` time-zone names) is unified to `TARGET_LOCALE` (`en-US`); explicit locale arguments and invalid-locale
+errors keep native behavior. `navigator.language(s)` and `Accept-Language` are not modified; set Chrome itself to `en-US` to change them.
+Plain JavaScript, no build step. Ported from the Tampermonkey userscript "Fake Timezone" v2.3.
 
 ## How it works
 
 - `src/geo-locale.js` runs in the page's main world (`"world": "MAIN"`) at `document_start` in all
-  URL frames (`all_frames: true`), patching `Date` / `Intl.DateTimeFormat` / `Temporal` /
+  URL frames (`all_frames: true`), patching `Date` / locale-taking `Intl.*` constructors / `Temporal` /
   `Document.prototype.lastModified` (with lightweight `Function.prototype.toString` masking) on SPOOF
   sites, and leaving DIRECT sites completely untouched. Known limits are listed at the end of the file.
 - `src/cn-domains.js` is the bundled CN domain list (Loyalsoldier `direct.txt`, ~110k domains) used
@@ -26,10 +28,10 @@ Ported from the Tampermonkey userscript "Fake Timezone" v2.3.
   before the built-in rules.
 - Limits: to stay low-intrusion and zero-breakage (no DOM prototype hooks, no `MutationObserver`, no Worker
   wrapping, no `webRequest` or host permissions), Web Workers (`Worker` / `SharedWorker` / `ServiceWorker`)
-  and dynamically created `about:blank` / `srcdoc` iframes keep the system timezone. URL iframes are patched
+  and dynamically created `about:blank` / `srcdoc` iframes keep the system timezone and locale. URL iframes are patched
   automatically by Chrome's `all_frames: true`. `challenges.cloudflare.com` (Cloudflare Turnstile) is excluded
   from injection (`exclude_matches`) to avoid frame/worker timezone mismatch. `Error.stack` is not scrubbed on
-  patched timezone methods; browser-native widgets (`<input type="date">`), system timezone, and non-JS network
+  patched methods; browser-native widgets (`<input type="date">`), system timezone, and non-JS network
   signals (HTTP headers / WebRTC / DNS) are not affected.
 - Toolbar icon colour, per tab: **blue/violet** = spoofed, **red/orange** = DIRECT, **amber** = patch
   failed, **grey** (the default) = not injected. No text badge, so the glyph stays

@@ -1,7 +1,7 @@
 // 用法：node test/test.mjs
 // 1. 在 vm 里加载域名表、用户规则模板 src/user-rules.example.js 和主脚本（不打补丁），检查若干主机名的判定和命中规则；
 // 2. 检查域名表和用户规则的全局变量被主脚本取走后删掉；
-// 3. 在独立的 vm 环境里检查 SPOOF / DIRECT 整体安装（DIRECT 零侵入、SPOOF 只改时区不改语言），以及时区补丁的输出；
+// 3. 在独立的 vm 环境里检查 SPOOF / DIRECT 整体安装（DIRECT 零侵入、SPOOF 改时区与 Intl 默认 locale、不改 navigator.language），以及时区补丁的输出；
 // 4. 对比 GEOSITE 查询和朴素实现；
 // 5. 检查 status.js / background.js / manifest.json。
 import assert from 'node:assert/strict';
@@ -84,8 +84,11 @@ const ny = realm('America/New_York');
 assert.equal(ny('navigator.language'), 'en-US'); // 不改语言
 assert.equal(ny('navigator.languages.join()'), 'en-US,en');
 assert.equal(ny('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
-assert.equal(ny('new Temporal.Instant().toLocaleString()'), '[null,"America/New_York"]');
-assert.equal(ny('new Temporal.Instant().toLocaleString(undefined, { timeZone: "UTC" })'), '[null,"UTC"]');
+assert.equal(ny('Intl.NumberFormat().resolvedOptions().locale'), 'en-US');
+assert.equal(ny('Intl.NumberFormat("zh-CN").resolvedOptions().locale'), 'zh-CN');
+assert.equal(ny('new Temporal.Instant().toLocaleString()'), '["en-US","America/New_York"]');
+assert.equal(ny('new Temporal.Instant().toLocaleString(undefined, { timeZone: "UTC" })'), '["en-US","UTC"]');
+assert.equal(ny('new Temporal.Instant().toLocaleString("zh-CN")'), '["zh-CN","America/New_York"]');
 assert.equal(ny('new Temporal.Duration().toLocaleString()'), '[null,null]');
 assert.equal(ny('Function.prototype.toString.call(Temporal.Instant.prototype.toLocaleString)'), 'function toLocaleString() { [native code] }');
 // Date.prototype 错误 this 报错文案与原生一致
@@ -149,7 +152,7 @@ for (const m of ['getYear', 'setFullYear', 'setMonth', 'setDate', 'setHours', 's
   assert.deepEqual({ ...pstRes }, { strStack: 'CUSTOM', arrOk: true, sameOrder: true });
 }
 
-// 整体安装（不带 noInstall）：SPOOF 只改时区不改语言；DIRECT 完全不打补丁（Date / Intl / Function.prototype.toString 原样保留）
+// 整体安装（不带 noInstall）：SPOOF 改时区与 Intl 默认 locale、不改 navigator.language；DIRECT 完全不打补丁
 function installed(hostname) {
   const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname }, Intl, BigInt });
   vm.runInContext(`globalThis.Navigator = class Navigator {
@@ -178,7 +181,12 @@ function installed(hostname) {
   assert.equal(spoof('navigator.language'), 'en-US');
   assert.equal(spoof('navigator.languages.join()'), 'en-US,en');
   assert.equal(spoof('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
-  assert.equal(spoof('Intl.NumberFormat === __origNF'), true, 'SPOOF 不应改写 Intl.NumberFormat');
+  assert.equal(spoof('Intl.NumberFormat !== __origNF'), true, 'SPOOF 应将 Intl.NumberFormat 默认 locale 统一为 en-US');
+  assert.equal(spoof('Function.prototype.toString.call(Intl.NumberFormat)'), 'function NumberFormat() { [native code] }');
+  assert.equal(spoof('Intl.NumberFormat.name'), 'NumberFormat');
+  assert.equal(spoof('new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale'), 'zh-CN');
+  assert.equal(spoof('new Intl.DateTimeFormat([]).resolvedOptions().locale'), 'en-US');
+  assert.equal(spoof('new Date(1.7e12).toLocaleString("zh-CN")'), '2023/11/14 17:13:20');
   assert.equal(spoof('Node.prototype.appendChild === __origAppend'), true, 'SPOOF 不应改写 DOM 插入方法');
   assert.equal(spoof('Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML").set === __origInner'), true, 'SPOOF 不应改写 innerHTML');
   assert.equal(spoof('Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow").get === __origCW'), true, 'SPOOF 不应改写 contentWindow');
@@ -191,21 +199,109 @@ function installed(hostname) {
   const direct = installed('www.baidu.com');
   assert.equal(direct('Date === __origDate'), true, 'DIRECT 不应改写 Date');
   assert.equal(direct('Intl.DateTimeFormat === __origDTF'), true, 'DIRECT 不应改写 Intl.DateTimeFormat');
+  assert.equal(direct('Intl.NumberFormat === __origNF'), true, 'DIRECT 不应改写 Intl.NumberFormat');
   assert.equal(direct('Function.prototype.toString === __origFTS'), true, 'DIRECT 不应改写 Function.prototype.toString');
   assert.equal(direct('Intl.DateTimeFormat().resolvedOptions().timeZone'), Intl.DateTimeFormat().resolvedOptions().timeZone);
 
-  // 中文宿主子进程下 SPOOF：时区改纽约，语言与时区全称跟随浏览器真实 zh-CN
+  // 中文宿主子进程（各页面用 vm 独立内置 Date/Intl，不共享宿主 Intl）：
+  // SPOOF 默认 locale 统一为 en-US、显式 locale 与非法输入行为保留、navigator.language 不动；DIRECT 完全零侵入
   const zhCheck = spawnSync(process.execPath, ['-e', `
     const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
     assert.equal(new Intl.NumberFormat().resolvedOptions().locale, 'zh-CN');
-    const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname: 'github.com' }, Intl, BigInt });
-    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/cn-domains.js')}, 'utf8'), c);
-    vm.runInContext(fs.readFileSync(${JSON.stringify(root + 'src/geo-locale.js')}, 'utf8'), c);
-    const run = (e) => vm.runInContext(e, c);
+    const read = (p) => fs.readFileSync(${JSON.stringify(root)} + '/' + p, 'utf8');
+    const mkPage = (hostname) => {
+      const c = vm.createContext({ console, __GEO_LOCALE_TEST__: {}, location: { hostname } });
+      vm.runInContext(\`
+        globalThis.navigator = { language: 'zh-CN', languages: ['zh-CN', 'zh'] };
+        globalThis.__origDate = Date;
+        globalThis.__origDTF = Intl.DateTimeFormat;
+        globalThis.__origNF = Intl.NumberFormat;
+        globalThis.__origCollator = Intl.Collator;
+        globalThis.__origLocale = Intl.Locale;
+        globalThis.__origFTS = Function.prototype.toString;
+      \`, c);
+      vm.runInContext(read('src/cn-domains.js'), c);
+      vm.runInContext(read('src/geo-locale.js'), c);
+      return (e) => vm.runInContext(e, c);
+    };
+    const run = mkPage('github.com');
+    assert.equal(run('navigator.language'), 'zh-CN');
+    assert.equal(run('navigator.languages.join()'), 'zh-CN,zh');
     assert.equal(run('Intl.DateTimeFormat().resolvedOptions().timeZone'), 'America/New_York');
-    assert.equal(run('Intl.DateTimeFormat().resolvedOptions().locale'), 'zh-CN');
-    assert.equal(run('new Date(1.7e12).toString()'), 'Tue Nov 14 2023 17:13:20 GMT-0500 (北美东部标准时间)');
-    assert.equal(run('new Date(Date.UTC(2024, 6, 15, 12)).toString()'), 'Mon Jul 15 2024 08:00:00 GMT-0400 (北美东部夏令时间)');
+    assert.equal(run('Intl.DateTimeFormat().resolvedOptions().locale'), 'en-US');
+    assert.equal(run('Intl.NumberFormat().resolvedOptions().locale'), 'en-US');
+    assert.equal(run(\`['DateTimeFormat','NumberFormat','Collator','PluralRules','RelativeTimeFormat','ListFormat','Segmenter','DurationFormat'].map(n => new Intl[n]().resolvedOptions().locale).join(',')\`), 'en-US,en-US,en-US,en-US,en-US,en-US,en-US,en-US');
+    // PluralRules：默认 locale 的 resolvedOptions().locale 与原生 DefaultLocale 一致；显式 locale 的 CLDR 回退保持原生
+    assert.equal(run(\`new Intl.PluralRules().select(1)\`), 'one');
+    assert.equal(run(\`new Intl.PluralRules('en-US').resolvedOptions().locale\`), new Intl.PluralRules('en-US').resolvedOptions().locale);
+    assert.equal(run(\`new Intl.PluralRules('zh-CN').resolvedOptions().locale\`), new Intl.PluralRules('zh-CN').resolvedOptions().locale);
+    assert.equal(run(\`Object.getOwnPropertyNames(Object.getOwnPropertyDescriptor(Intl.PluralRules.prototype, 'resolvedOptions').value).join(',')\`), 'length,name');
+    // 不用 new 调用：原生允许的 DateTimeFormat / NumberFormat / Collator 返回实例，其余抛原生 TypeError
+    assert.equal(run(\`Intl.DateTimeFormat().resolvedOptions().timeZone\`), 'America/New_York');
+    assert.equal(run(\`Intl.NumberFormat().resolvedOptions().locale\`), 'en-US');
+    assert.equal(run(\`Intl.Collator().resolvedOptions().locale\`), 'en-US');
+    for (const n of ['PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
+      assert.equal(run(\`(() => { try { Intl.\${n}(); return 'no-throw'; } catch (e) { return e instanceof TypeError ? 'TypeError' : e.name; } })()\`), 'TypeError', n);
+      assert.equal(run(\`(() => { try { Intl.\${n}(''); return 'no-throw'; } catch (e) { return e instanceof TypeError ? 'TypeError' : e.name; } })()\`), 'TypeError', n + ' bad locale without new');
+    }
+    assert.equal(run(\`new Intl.DisplayNames(undefined, { type: 'region' }).of('US')\`), 'United States');
+    assert.equal(run(\`[undefined, [], {}, { length: 0 }, [,]].map(l => new Intl.DateTimeFormat(l).resolvedOptions().locale).join(',')\`), 'en-US,en-US,en-US,en-US,en-US');
+    assert.equal(run(\`new Intl.NumberFormat([]).resolvedOptions().locale\`), 'en-US');
+    // 显式 locale（含 Intl.Locale、数组、非 en-US）原样保留
+    assert.equal(run(\`new Intl.DateTimeFormat('zh-CN').resolvedOptions().locale\`), 'zh-CN');
+    assert.equal(run(\`new Intl.DateTimeFormat(['zh-CN']).resolvedOptions().locale\`), 'zh-CN');
+    assert.equal(run(\`new Intl.DateTimeFormat(new Intl.Locale('zh-CN')).resolvedOptions().locale\`), 'zh-CN');
+    assert.equal(run(\`new Intl.NumberFormat('zh-CN').resolvedOptions().locale\`), 'zh-CN');
+    assert.equal(run(\`new Intl.Collator('zh-CN').resolvedOptions().locale\`), 'zh-CN');
+    assert.equal(run(\`new Intl.DisplayNames('zh-CN', { type: 'region' }).of('US')\`), '美国');
+    // 非法 locale 报错与原生一致
+    assert.equal(run(\`(() => { try { new Intl.NumberFormat(''); return 'no-throw'; } catch (e) { return e.name + ': ' + e.message; } })()\`), 'RangeError: Incorrect locale information provided');
+    assert.equal(run(\`(() => { try { new Intl.DateTimeFormat(null); return 'no-throw'; } catch (e) { return e.name; } })()\`), 'TypeError');
+    assert.equal(run(\`[undefined] && (() => { try { new Intl.DateTimeFormat([undefined]); return 'no-throw'; } catch (e) { return e.name; } })()\`), 'TypeError');
+    // locales getter 只求值一次（不因预检再传原对象给原生而读两次）
+    assert.equal(run(\`(() => { let n = 0; const loc = new Intl.NumberFormat({ length: 1, get 0() { n++; return 'de-DE'; } }).resolvedOptions().locale; return n + ':' + loc; })()\`), '1:de-DE');
+    assert.equal(run(\`(() => { let n = 0; const loc = new Intl.PluralRules({ length: 1, get 0() { n++; return 'de-DE'; } }).resolvedOptions().locale; return n + ':' + loc; })()\`), '1:de');
+    // Date.toLocale* 默认走 en-US + 目标时区；Invalid Date 与非法 receiver 优先于 locales 校验；Date.toString 时区全称也是英文
+    for (const m of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      assert.equal(run(\`new Date(NaN).\${m}('')\`), 'Invalid Date', m + ' NaN empty locale');
+      assert.equal(run(\`new Date(NaN).\${m}(null)\`), 'Invalid Date', m + ' NaN null locale');
+      assert.equal(run(\`(() => { try { Date.prototype.\${m}.call({}, ''); return 'no-throw'; } catch (e) { return e.name + ': ' + e.message; } })()\`), \`TypeError: Method Date.prototype.\${m} called on incompatible receiver #<Object>\`, m + ' badThis + badLocale');
+    }
+    assert.equal(run('new Date(1.7e12).toString()'), 'Tue Nov 14 2023 17:13:20 GMT-0500 (Eastern Standard Time)');
+    assert.equal(run('new Date(Date.UTC(2024, 6, 15, 12)).toString()'), 'Mon Jul 15 2024 08:00:00 GMT-0400 (Eastern Daylight Time)');
+    assert.equal(run('new Date(1.7e12).toLocaleString()'), '11/14/2023, 5:13:20 PM');
+    assert.equal(run('new Date(1.7e12).toLocaleDateString()'), '11/14/2023');
+    assert.equal(run('new Date(1.7e12).toLocaleTimeString()'), '5:13:20 PM');
+    assert.equal(run('new Date(1.7e12).toLocaleString([])'), '11/14/2023, 5:13:20 PM');
+    assert.equal(run('new Date(1.7e12).toLocaleString("zh-CN")'), '2023/11/14 17:13:20');
+    assert.equal(run('new Date(1.7e12).toLocaleString(undefined, { timeZone: "UTC" })'), '11/14/2023, 10:13:20 PM');
+    // 原生形状伪装；不包装 Locale / getCanonicalLocales
+    assert.equal(run('Intl.NumberFormat.name'), 'NumberFormat');
+    assert.equal(run('Intl.Collator.name'), 'Collator');
+    assert.equal(run('Function.prototype.toString.call(Intl.NumberFormat)'), 'function NumberFormat() { [native code] }');
+    assert.equal(run('Function.prototype.toString.call(Intl.DateTimeFormat)'), 'function DateTimeFormat() { [native code] }');
+    assert.equal(run('Intl.NumberFormat instanceof Function'), true);
+    assert.equal(run('Object.getPrototypeOf(Intl.NumberFormat) === Object.getPrototypeOf(__origNF)'), true);
+    assert.equal(run('Intl.Locale === __origLocale'), true);
+    assert.equal(run('JSON.stringify(Intl.getCanonicalLocales())'), '[]');
+    assert.equal(run(\`(() => { try { new Intl.Locale(undefined); return 'no-throw'; } catch (e) { return e.name; } })()\`), 'TypeError');
+    // DIRECT 完全零侵入（独立 realm 原生引用逐一比对）
+    const d = mkPage('www.baidu.com');
+    for (const expr of ['Date === __origDate', 'Intl.DateTimeFormat === __origDTF', 'Intl.NumberFormat === __origNF', 'Intl.Collator === __origCollator', 'Function.prototype.toString === __origFTS']) {
+      assert.equal(d(expr), true, 'DIRECT 不应改写: ' + expr);
+    }
+    assert.equal(d('Intl.DateTimeFormat().resolvedOptions().locale'), 'zh-CN');
+    assert.equal(d('Intl.NumberFormat().resolvedOptions().locale'), 'zh-CN');
+    // patchRealm 显式传空 locale 时不包装 NumberFormat / PluralRules 等其他 Intl 构造器
+    {
+      const c2 = vm.createContext({ console, __GEO_LOCALE_TEST__: { noInstall: true }, location: { hostname: 'github.com' } });
+      vm.runInContext('globalThis.__origNF = Intl.NumberFormat; globalThis.__origPR = Intl.PluralRules;', c2);
+      vm.runInContext(read('src/geo-locale.js'), c2);
+      vm.runInContext("__GEO_LOCALE_TEST__.patchRealm(globalThis, 'America/New_York', '')", c2);
+      assert.equal(vm.runInContext('Intl.NumberFormat === __origNF && Intl.PluralRules === __origPR', c2), true);
+      assert.equal(vm.runInContext('Intl.DateTimeFormat().resolvedOptions().timeZone', c2), 'America/New_York');
+      assert.equal(vm.runInContext('Intl.DateTimeFormat().resolvedOptions().locale', c2), 'zh-CN');
+    }
   `], { env: { ...process.env, LC_ALL: 'zh_CN.UTF-8' }, encoding: 'utf8' });
   assert.equal(zhCheck.status, 0, zhCheck.stderr);
   console.log('SPOOF / DIRECT 整体安装检查通过');

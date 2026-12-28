@@ -3,7 +3,8 @@
  * 1. 是否伪装时区由页面 location.hostname 在运行时按 RULES 判断：
  *    - DIRECT：保持系统真实时区，不碰页面任何原生 API。
  *    - SPOOF ：伪装成 TARGET_TZ；也可写 SPOOF:Europe/London 指定别的时区。
- *    本扩展不修改页面语言或 Accept-Language 请求头（如需英文环境，请直接将浏览器设为 en-US）。
+ *    SPOOF 页未显式传 locale 的 Intl 与 Date / Temporal.Instant 的 toLocale* 调用默认用 TARGET_LOCALE（en-US）；
+ *    本扩展不修改 navigator.language(s) 或 Accept-Language 请求头。
  * 2. RULES 写法与 Clash 一致：'类型,值,策略'，从上往下，先命中先生效。
  *    支持的类型：
  *      DOMAIN          完整域名
@@ -33,6 +34,9 @@
 
   /** 默认伪装的时区（规则里写 SPOOF 就用它） */
   const TARGET_TZ = 'America/New_York';
+
+  /** SPOOF 页 Intl 默认 locale（只在调用方没指定有效 locale 时替换，不影响 navigator.language / Accept-Language） */
+  const TARGET_LOCALE = 'en-US';
 
   // ======================================================================
   // 二、规则表（Clash 风格）
@@ -338,9 +342,11 @@
   /**
    * @param win 要打补丁的全局对象（window / globalThis）
    * @param tz  目标时区，如 'America/New_York'
+   * @param locale 目标默认 locale（默认取 TARGET_LOCALE；传空值则不替换默认 locale）
    */
-  function patchRealm(win, tz) {
+  function patchRealm(win, tz, locale) {
     'use strict';
+    if (locale === undefined) locale = TARGET_LOCALE;
     if (!tz) return;
 
     const RealDate = win.Date;
@@ -400,6 +406,7 @@
       toLocaleTimeString: DateProto.toLocaleTimeString,
     };
     const NativeDTF = win.Intl.DateTimeFormat;
+    const getCanonicalLocales = win.Intl.getCanonicalLocales;
     const formatToParts = NativeDTF.prototype.formatToParts;
 
     // ---------- 核心：时间戳 <-> 目标时区的本地时间 ----------
@@ -412,8 +419,8 @@
       timeZone: tz, era: 'short', year: 'numeric', month: 'numeric', day: 'numeric',
       hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
     }));
-    // 时区全称跟随浏览器真实 locale；英语 locale 下 dtfNameEn 直接复用 dtfName 避免重复格式化
-    const dtfName = lazy(() => new NativeDTF(undefined, { timeZone: tz, timeZoneName: 'long' }));
+    // 时区全称跟随目标默认 locale；英语 locale 下 dtfNameEn 直接复用 dtfName 避免重复格式化
+    const dtfName = lazy(() => new NativeDTF(locale || undefined, { timeZone: tz, timeZoneName: 'long' }));
     const dtfNameEn = lazy(() => /^en(?:-|$)/i.test(dtfName().resolvedOptions().locale)
       ? dtfName()
       : new NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }));
@@ -814,15 +821,18 @@
         const t = readTime(this, origDate.toTimeString);
         return t !== t ? 'Invalid Date' : timeString(fieldsAt(t), t);
       },
-      // 交给原生实现，只在没写 timeZone 时补上目标时区（原生会处理默认的日期/时间字段）
+      // 交给原生实现，先校验 this 与 NaN（原生在解析 locales/options 前返回 'Invalid Date'），再补上默认 locale 和目标时区
       toLocaleString() {
-        return Reflect.apply(nativeLocale.toLocaleString, this, [arguments[0], withTz(arguments[1])]);
+        const t = readTime(this, nativeLocale.toLocaleString);
+        return t !== t ? 'Invalid Date' : Reflect.apply(nativeLocale.toLocaleString, this, [withLocale(arguments[0]), withTz(arguments[1])]);
       },
       toLocaleDateString() {
-        return Reflect.apply(nativeLocale.toLocaleDateString, this, [arguments[0], withTz(arguments[1])]);
+        const t = readTime(this, nativeLocale.toLocaleDateString);
+        return t !== t ? 'Invalid Date' : Reflect.apply(nativeLocale.toLocaleDateString, this, [withLocale(arguments[0]), withTz(arguments[1])]);
       },
       toLocaleTimeString() {
-        return Reflect.apply(nativeLocale.toLocaleTimeString, this, [arguments[0], withTz(arguments[1])]);
+        const t = readTime(this, nativeLocale.toLocaleTimeString);
+        return t !== t ? 'Invalid Date' : Reflect.apply(nativeLocale.toLocaleTimeString, this, [withLocale(arguments[0]), withTz(arguments[1])]);
       },
     };
 
@@ -858,6 +868,26 @@
       return copy;
     }
 
+    const DEFAULT_LOCALE = Symbol();
+
+    /**
+     * 规范化 locales 参数：原生会走 DefaultLocale（undefined 或 CanonicalizeLocaleList 为空）时返回 DEFAULT_LOCALE；
+     * 非空返回规范化数组，避免 array-like getter 被原生二次求值；'' / null 等由 getCanonicalLocales 抛原生报错。
+     */
+    function normalizeLocale(locales) {
+      if (locales === undefined) return DEFAULT_LOCALE;
+      const canon = Reflect.apply(getCanonicalLocales, win.Intl, [locales]);
+      if (canon.length === 0) return DEFAULT_LOCALE;
+      return typeof locales === 'string' ? locales : canon;
+    }
+
+    /** 没指定有效 locale 列表时返回目标 locale；显式传了的返回规范化数组 */
+    function withLocale(locales) {
+      if (!locale) return locales;
+      const r = normalizeLocale(locales);
+      return r === DEFAULT_LOCALE ? locale : r;
+    }
+
     for (const key of Object.keys(methods)) install(DateProto, key, disguise(methods[key]));
 
     const statics = {
@@ -891,14 +921,64 @@
       });
     }
 
-    // ---------- Intl.DateTimeFormat ----------
-    // 没写 timeZone 的实例直接注入目标时区，resolvedOptions().timeZone 自然就是目标时区；
-    // 显式传了 timeZone 的实例原样保留，所以不需要再改 resolvedOptions。
+    // ---------- Intl.DateTimeFormat 与其余 Intl 构造器的默认 locale ----------
+    // DateTimeFormat 没写 timeZone 的实例注入目标时区，没写 locale 的注入目标 locale；
+    // 其余带 locales 首参的 Intl 构造器只替换默认 locale，不动 options（Locale / getCanonicalLocales 首参不是 locales 列表，不包）。
+    // 不用 new 调用时直接 Reflect.apply 原生构造器：原生允许（DateTimeFormat/NumberFormat/Collator）则正常构造，原生禁止则由原生抛 requires 'new'。
 
     const FakeDTF = function DateTimeFormat() {
-      return Reflect.construct(NativeDTF, [arguments[0], withTz(arguments[1])], new.target || FakeDTF);
+      const args = [withLocale(arguments[0]), withTz(arguments[1])];
+      return new.target ? Reflect.construct(NativeDTF, args, new.target) : Reflect.apply(NativeDTF, this, args);
     };
     wrapConstructor(win.Intl, 'DateTimeFormat', NativeDTF, FakeDTF);
+
+    if (locale) {
+      // 原生允许不用 new 调用的构造器（保留 Legacy FallbackSymbol 链式初始化）
+      for (const name of ['NumberFormat', 'Collator']) {
+        const Native = win.Intl[name];
+        if (typeof Native !== 'function') continue;
+        const Fake = { [name]: function () {
+          const args = [withLocale(arguments[0]), arguments[1]];
+          return new.target ? Reflect.construct(Native, args, new.target) : Reflect.apply(Native, this, args);
+        } }[name];
+        wrapConstructor(win.Intl, name, Native, Fake);
+      }
+
+      // 原生禁止不用 new 调用的构造器：先让原生抛 requires 'new'，避免非法 locales 先抛 RangeError
+      for (const name of ['RelativeTimeFormat', 'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
+        const Native = win.Intl[name];
+        if (typeof Native !== 'function') continue;
+        const Fake = { [name]: function () {
+          if (!new.target) return Reflect.apply(Native, this, arguments);
+          return Reflect.construct(Native, [withLocale(arguments[0]), arguments[1]], new.target);
+        } }[name];
+        wrapConstructor(win.Intl, name, Native, Fake);
+      }
+
+      // PluralRules 特殊：原生 locales 传 undefined 时 resolvedOptions().locale 保留 DefaultLocale（如 'en-US'），
+      // 显式传 'en-US' 则会按 CLDR 复数规则表回退成 'en'；只对默认 locale 构造的实例把 resolvedOptions().locale 标回目标 locale。
+      const defaultLocalePr = new WeakSet();
+      const NativePR = win.Intl.PluralRules;
+      if (typeof NativePR === 'function' && NativePR.prototype && typeof NativePR.prototype.resolvedOptions === 'function') {
+        const origPrResolved = NativePR.prototype.resolvedOptions;
+        const FakePR = function PluralRules() {
+          if (!new.target) return Reflect.apply(NativePR, this, arguments);
+          const r = normalizeLocale(arguments[0]);
+          const def = r === DEFAULT_LOCALE;
+          const instance = Reflect.construct(NativePR, [def ? locale : r, arguments[1]], new.target);
+          if (def) defaultLocalePr.add(instance);
+          return instance;
+        };
+        const prHolder = {
+          resolvedOptions() {
+            const res = Reflect.apply(origPrResolved, this, arguments);
+            return defaultLocalePr.has(this) ? Object.assign(res, { locale }) : res;
+          },
+        };
+        install(NativePR.prototype, 'resolvedOptions', disguise(prHolder.resolvedOptions));
+        wrapConstructor(win.Intl, 'PluralRules', NativePR, FakePR);
+      }
+    }
 
     // ---------- Temporal（如果浏览器有） ----------
 
@@ -921,9 +1001,17 @@
     const InstProto = win.Temporal && win.Temporal.Instant && win.Temporal.Instant.prototype;
     const origInstLocale = InstProto && InstProto.toLocaleString;
     if (typeof origInstLocale === 'function') {
+      const epochDesc = Object.getOwnPropertyDescriptor(InstProto, 'epochMilliseconds');
+      const origInstEpoch = epochDesc && epochDesc.get;
       // Instant.toLocaleString 不传 timeZone 时默认取系统时区；其余 Temporal 类型不依赖系统时区
       const holder = {
-        toLocaleString() { return Reflect.apply(origInstLocale, this, [arguments[0], withTz(arguments[1])]); },
+        toLocaleString() {
+          if (typeof origInstEpoch === 'function') {
+            try { Reflect.apply(origInstEpoch, this, []); }
+            catch (e) { return Reflect.apply(origInstLocale, this, []); }
+          }
+          return Reflect.apply(origInstLocale, this, [withLocale(arguments[0]), withTz(arguments[1])]);
+        },
       };
       install(InstProto, 'toLocaleString', disguise(holder.toLocaleString));
     }
@@ -964,7 +1052,7 @@
   }
 
   const policy = resolvePolicy(location.hostname, COMPILED_RULES);
-  // SPOOF：改时区；DIRECT（含 about:blank 等无主机名页面）：保持系统真实时区，不碰页面任何原生 API
+  // SPOOF：改时区与 Intl 默认 locale；DIRECT（含 about:blank 等无主机名页面）：保持系统真实时区与语言，不碰页面任何原生 API
   const tz = policy.mode === 'SPOOF' ? policy.tz : null;
   let applied = false; // 是否真的打上了补丁
   if (tz) {
@@ -1017,7 +1105,7 @@
   //    专用 Worker / SharedWorker / ServiceWorker 以及动态创建的 about:blank / srcdoc iframe 均保持系统真实时区。
   //    带独立 URL 的 iframe 由 manifest 的 all_frames: true 按自身域名自动注入处理。
   // 2. Function.prototype.toString 与 Error.stack：
-  //    被替换的 Date / Intl.DateTimeFormat / Temporal / Document.lastModified 函数在 toString 下显示 "[native code]"，
+  //    被替换的 Date / Intl.DateTimeFormat 等 Intl 构造器 / Temporal / Document.lastModified 函数在 toString 下显示 "[native code]"，
   //    name、length、没有 prototype、不能 new、属性描述符均与原生一致；不清理 Error.stack，
   //    刻意触发这些方法抛错时调用栈里仍会出现扩展路径。
   // 3. 不带时区的字符串解析（如 '2025/01/01 10:00'）靠正则判断字符串里有没有写明时区，
@@ -1026,8 +1114,9 @@
   //    toString 里的时区全称取「该时区近年的标准/夏令时名称」，1970 年以前按现行规则外推夏令时，
   //    与 Chrome 在测试里逐字一致（NY、London、Lord_Howe、Kolkata、Sao_Paulo、Kathmandu），
   //    但个别时区在 1970 年以前的夏令时标记可能与 ICU 原生有出入。
-  // 4. 本脚本只改 JS 层看到的时区，不修改语言（navigator.language(s) / Intl 默认 locale / HTTP Accept-Language）；
-  //    如需统一英文环境，请直接将浏览器默认语言设为 en-US。系统时区、HTTP 头、TCP/WebRTC 指纹等不在管辖内。
+  // 4. SPOOF 页会把 Intl 默认 locale（含 Date / Temporal.Instant 的 toLocale* 默认值与 toString 时区全称）统一为
+  //    TARGET_LOCALE（en-US），显式传入的 locale 保持原样；不修改 navigator.language(s) 与 HTTP Accept-Language。
+  //    系统时区、HTTP 头、TCP/WebRTC 指纹等不在管辖内。
   //    页面脚本也改不到浏览器原生控件（如 <input type="date"> 的显示格式），它们仍跟随浏览器 / 系统设置。
 })();
 

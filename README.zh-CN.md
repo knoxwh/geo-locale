@@ -6,26 +6,27 @@ Chrome（MV3）扩展：按地区切换时区，规则是 `src/geo-locale.js` �
 （`DOMAIN-SUFFIX`、`IP-CIDR`、`GEOSITE,cn`……`MATCH`）：
 
 - **SPOOF**（其余站点）：网页读到的时区是 `America/New_York`（`Date`、`Intl.DateTimeFormat`、
-  `Temporal.Now`、`Temporal.Instant.prototype.toLocaleString`、`Document.prototype.lastModified`）。
-- **DIRECT**（国内站点和公司内网）：完全不打补丁，保持系统真实时区，零原生 API 钩子。
+  `Temporal.Now`、`Temporal.Instant.prototype.toLocaleString`、`Document.prototype.lastModified`），`Intl` 默认 locale 为 `en-US`（`TARGET_LOCALE`）。
+- **DIRECT**（国内站点和公司内网）：完全不打补丁，保持系统真实时区和 locale，零原生 API 钩子。
 
-不修改语言（`navigator.language(s)`、`Intl` 默认 locale、`Accept-Language`）；如需全站英文环境，请直接将浏览器设为 `en-US`。
+SPOOF 页未显式传 locale 的 `Intl` 调用（含 `Date.prototype.toLocale*`、`Temporal.Instant.prototype.toLocaleString` 默认值和 `Date.prototype.toString` 时区全称）
+统一用 `TARGET_LOCALE`（`en-US`）；显式传入的 locale 和非法值报错保持原生行为。不修改 `navigator.language(s)` 和 `Accept-Language`；如需这两项也为英文，请直接将浏览器语言设为 `en-US`。
 纯 JavaScript，无需构建。由油猴脚本 Fake Timezone v2.3 移植而来。
 
 ## 原理
 
 - `src/geo-locale.js` 在页面主环境（`"world": "MAIN"`）、`document_start`、所有带 URL 的 frame（`all_frames: true`）里运行，
-  在 SPOOF 站点只改 `Date` / `Intl.DateTimeFormat` / `Temporal` / `Document.prototype.lastModified`
+  在 SPOOF 站点只改 `Date` / 带 `locales` 首参的 `Intl.*` 构造器 / `Temporal` / `Document.prototype.lastModified`
   （加轻量 `Function.prototype.toString` 伪装），DIRECT 站点完全不碰任何原生 API；不改 DOM 方法，不包装 Worker，零敏感权限。
   已知限制见文件末尾。
 - `src/cn-domains.js` 是打包进扩展的国内域名表（Loyalsoldier `direct.txt`，约 11 万条），供 `GEOSITE,cn` 使用。
   它紧挨着主脚本之前加载，主脚本取走后删掉这个全局变量。
 - 自己的规则（公司内网等）写在 `src/user-rules.js`，不进 git，排在内置规则前面。
 - 限制：为了低侵入、零破坏（不钩 DOM 原型方法、不挂 `MutationObserver`、不包装 Worker、无需 `webRequest` 或主机权限），
-  Web Worker（`Worker` / `SharedWorker` / `ServiceWorker`）和动态 `about:blank` / `srcdoc` iframe 保持系统真实时区；
+  Web Worker（`Worker` / `SharedWorker` / `ServiceWorker`）和动态 `about:blank` / `srcdoc` iframe 保持系统真实时区和默认 locale；
   带独立 URL 的 iframe 由 Chrome 的 `all_frames: true` 自动注入处理。
   `challenges.cloudflare.com`（Cloudflare Turnstile）已在 `manifest.json`（`exclude_matches`）中排除，避免验证框主线程与 Worker 时区不一致。
-  不清理被补丁时区方法的 `Error.stack`；页面脚本也改不了浏览器原生控件（`<input type="date">`）、系统时区或非 JS 网络信号（HTTP 头 / WebRTC / DNS）。
+  不清理被补丁方法的 `Error.stack`；页面脚本也改不了浏览器原生控件（`<input type="date">`）、系统时区或非 JS 网络信号（HTTP 头 / WebRTC / DNS）。
 - 工具栏图标按标签页变色：**蓝紫** = 已伪装，**红橙** = 直连，**琥珀** = 补丁失败，**灰色**（默认）= 没注入。不用文字角标，16px 下图案不会被挡。
   鼠标悬停可看主机名、命中规则和时区。`src/status.js`（隔离环境，仅顶层窗口）通过 `CustomEvent` 把主环境状态转发给 `src/background.js`。
 
